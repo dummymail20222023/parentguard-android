@@ -1,0 +1,55 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "families": {
+      "$familyId": {
+        // The parent (owner) can read, write and delete everything in its family.
+        ".read": "auth != null && data.child('owner').val() === auth.uid",
+        ".write": "auth != null && data.child('owner').val() === auth.uid",
+
+        // Whoever creates a family claims it, once. Family ids are 128-bit random values from the QR code.
+        "owner": {
+          ".write": "auth != null && !data.exists() && newData.val() === auth.uid",
+          ".validate": "newData.isString() && newData.val().length >= 10 && newData.val().length <= 128"
+        },
+
+        // The owner admits the child's account after the in-person SAS check.
+        "members": {
+          "$uid": {
+            ".validate": "newData.val() === 'child'"
+          }
+        },
+
+        // Any signed-in account may answer a pairing offer once, and only as itself. Only the owner can read it.
+        "pairing_response": {
+          ".write": "auth != null && data.parent().child('owner').exists() && ((!data.exists() && newData.child('childAuthUid').val() === auth.uid) || data.child('childAuthUid').val() === auth.uid)",
+          ".validate": "newData.child('childAuthUid').val() === auth.uid"
+        },
+
+        // Admitted child: upload encrypted telemetry. (The parent reads and deletes it as owner.)
+        "latest_envelope": {
+          ".write": "auth != null && data.parent().child('members').child(auth.uid).val() === 'child'",
+          ".validate": "newData.hasChildren()"
+        },
+
+        // Admitted child: read the parent's signed command and delete it once handled. Only the owner can create one.
+        "pending_command": {
+          ".read": "auth != null && data.parent().child('members').child(auth.uid).val() === 'child'",
+          ".write": "auth != null && !newData.exists() && data.parent().child('members').child(auth.uid).val() === 'child'"
+        },
+
+        // Either side can end the pairing and the other can see it.
+        "unpair_notice": {
+          ".read": "auth != null && data.parent().child('members').child(auth.uid).val() === 'child'",
+          ".write": "auth != null && data.parent().child('members').child(auth.uid).val() === 'child'"
+        },
+
+        // Nothing else may be stored under a family.
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

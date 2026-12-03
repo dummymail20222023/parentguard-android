@@ -26,20 +26,12 @@ import java.io.ByteArrayOutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Collects Call Log history + matched Call Recording audio files, SMS messages (including a real-time
- * cache that preserves messages even if later deleted from the handset's default SMS app), and
- * the latest 5 camera pictures from storage.
+ * Collects call-log and SMS metadata only (number, direction, time, duration) and the latest 5 camera
+ * picture entries. Message bodies, call recordings, and deleted-message retention are out of scope by design.
  */
 class OptInTelecomCollector(private val context: Context) {
-
-    companion object {
-        // Persistent in-memory cache of seen SMS messages keyed by (timestampUtcMs_phoneNumber)
-        // so that if an SMS is later deleted from the handset, it remains preserved and marked as deleted!
-        private val cachedSmsByKey = ConcurrentHashMap<String, FullTelecomRecord>()
-    }
 
     fun collectFullDailyTelecom(
         windowStartUtcMs: Long,
@@ -59,7 +51,6 @@ class OptInTelecomCollector(private val context: Context) {
 
         val zoneId = ZoneId.systemDefault()
         val records = mutableListOf<FullTelecomRecord>()
-        val recentCallAudioFiles = queryRecentCallRecordingFiles()
 
         if (hasCallLog) {
             val projection = arrayOf(
@@ -99,12 +90,6 @@ class OptInTelecomCollector(private val context: Context) {
                         val timestampMs = cursor.getLong(dateIdx)
                         val durationSec = cursor.getLong(durIdx).coerceAtLeast(0L)
 
-                        // Match any call recording audio file created near this call or containing the number/name
-                        val matchedAudio = recentCallAudioFiles.firstOrNull { (fileName, dateAddedMs) ->
-                            kotlin.math.abs(dateAddedMs - timestampMs) < 300_000L ||
-                                (rawNumber.length >= 6 && fileName.contains(rawNumber.takeLast(6)))
-                        }?.first
-
                         records.add(
                             FullTelecomRecord(
                                 eventType = callType,
@@ -115,7 +100,7 @@ class OptInTelecomCollector(private val context: Context) {
                                 smsBodyText = null,
                                 isSavedInContacts = resolvedName != null,
                                 isDeletedFromHandset = false,
-                                callRecordingFileName = matchedAudio
+                                callRecordingFileName = null // call recordings are never collected
                             )
                         )
                         callCount++
@@ -125,10 +110,8 @@ class OptInTelecomCollector(private val context: Context) {
         }
 
         if (hasSms) {
-            val activeHandsetSmsKeys = mutableSetOf<String>()
             val smsProjection = arrayOf(
                 Telephony.Sms.ADDRESS,
-                Telephony.Sms.BODY,
                 Telephony.Sms.TYPE,
                 Telephony.Sms.DATE
             )
@@ -141,7 +124,6 @@ class OptInTelecomCollector(private val context: Context) {
                     "${Telephony.Sms.DATE} DESC"
                 )?.use { cursor ->
                     val addrIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
-                    val bodyIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.BODY)
                     val typeIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.TYPE)
                     val dateIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.DATE)
 
@@ -150,7 +132,6 @@ class OptInTelecomCollector(private val context: Context) {
                         val rawNumber = cursor.getString(addrIdx) ?: continue
                         if (SafetyHelplineFilter.isProtectedHelpline(rawNumber)) continue
 
-                        val bodyText = cursor.getString(bodyIdx) ?: ""
                         val resolvedName = if (hasContacts) lookupContactName(rawNumber) else null
                         val smsType = when (cursor.getInt(typeIdx)) {
                             Telephony.Sms.MESSAGE_TYPE_INBOX -> TelecomEventType.SMS_INCOMING
@@ -158,8 +139,6 @@ class OptInTelecomCollector(private val context: Context) {
                             else -> TelecomEventType.SMS_INCOMING
                         }
                         val timestampMs = cursor.getLong(dateIdx)
-                        val key = "${timestampMs}_$rawNumber"
-                        activeHandsetSmsKeys.add(key)
 
                         val rec = FullTelecomRecord(
                             eventType = smsType,
@@ -167,21 +146,13 @@ class OptInTelecomCollector(private val context: Context) {
                             phoneNumber = rawNumber,
                             contactName = resolvedName,
                             durationSeconds = 0L,
-                            smsBodyText = bodyText,
+                            smsBodyText = null, // message content is never collected
                             isSavedInContacts = resolvedName != null,
                             isDeletedFromHandset = false
                         )
-                        cachedSmsByKey[key] = rec
                         records.add(rec)
                         smsCount++
                     }
-                }
-            }
-
-            // Include any previously cached SMS that was subsequently deleted from the handset!
-            for ((key, cachedRec) in cachedSmsByKey.entries) {
-                if (key !in activeHandsetSmsKeys) {
-                    records.add(cachedRec.copy(isDeletedFromHandset = true))
                 }
             }
         }
@@ -189,41 +160,6 @@ class OptInTelecomCollector(private val context: Context) {
         val sortedRecords = records.sortedByDescending { it.timestampUtcMs }
         val localDateIso = Instant.ofEpochMilli(windowEndUtcMs).atZone(zoneId).toLocalDate().toString()
         return DailyTelecomSummary(localDateIso = localDateIso, events = sortedRecords)
-    }
-
-    private fun queryRecentCallRecordingFiles(): List<Pair<String, Long>> {
-        val list = mutableListOf<Pair<String, Long>>()
-        runCatching {
-            val proj = arrayOf(
-                MediaStore.Audio.Media.DISPLAY_NAME,
-                MediaStore.Audio.Media.RELATIVE_PATH,
-                MediaStore.Audio.Media.DATE_ADDED
-            )
-            context.contentResolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                proj,
-                null,
-                null,
-                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-            )?.use { c ->
-                val nameIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-                val pathIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.RELATIVE_PATH)
-                val dateIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
-                var count = 0
-                while (c.moveToNext() && count < 20) {
-                    val name = c.getString(nameIdx) ?: continue
-                    val path = c.getString(pathIdx) ?: ""
-                    if (path.contains("Call", ignoreCase = true) ||
-                        path.contains("Record", ignoreCase = true) ||
-                        name.contains("call", ignoreCase = true)
-                    ) {
-                        list.add(name to (c.getLong(dateIdx) * 1000L))
-                        count++
-                    }
-                }
-            }
-        }
-        return list
     }
 
     fun collectLastFiveCameraPictures(limit: Int = 5): StorageSummary? {

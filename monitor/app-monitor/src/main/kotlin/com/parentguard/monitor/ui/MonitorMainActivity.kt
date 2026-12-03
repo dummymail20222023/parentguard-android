@@ -25,7 +25,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
@@ -45,8 +44,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.parentguard.core.crypto.DeviceKeyManager
+import com.parentguard.core.crypto.EnvelopePolicy
+import com.parentguard.core.crypto.PairingStore
+import com.parentguard.core.crypto.ParentCommandSigner
 import com.parentguard.core.network.FirebaseRealtimeRelayClient
-import com.parentguard.core.network.FirebaseRelayConfig
 import com.parentguard.core.protocol.RemoteParentCommand
 import com.parentguard.core.protocol.TelecomEventType
 import com.parentguard.core.protocol.TelemetryPayload
@@ -73,7 +75,7 @@ class MonitorMainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                ParentMonitorDashboardScreen()
+                MonitorRoot()
             }
         }
     }
@@ -215,7 +217,7 @@ object AdminMediaDownloadHelper {
 
         appendLine("[4. SOCIAL MEDIA & APP NOTIFICATIONS (${p.whatsAppActivityLog.size} records)]")
         p.whatsAppActivityLog.forEach { w ->
-            appendLine("  - [${fmt.format(Date(w.timestampUtcMs))}] [${w.appName}] ${w.senderOrContactTitle}: \"${w.messageOrCallDetail}\"")
+            appendLine("  - [${fmt.format(Date(w.timestampUtcMs))}] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}")
         }
         appendLine()
 
@@ -227,49 +229,72 @@ object AdminMediaDownloadHelper {
 }
 
 @Composable
-fun ParentMonitorDashboardScreen() {
+fun ParentMonitorDashboardScreen(
+    pairingStore: PairingStore,
+    onUnpairClicked: () -> Unit,
+    onPeerUnpaired: () -> Unit
+) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("pg_monitor_prefs", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
 
-    var firebaseDbUrl by remember {
-        val saved = prefs.getString("firebase_db_url", null)
-        val initial = if (saved.isNullOrBlank() || saved.contains("REPLACE-WITH-YOUR-PROJECT")) {
-            FirebaseRelayConfig.DEFAULT_FIREBASE_DB_URL
-        } else {
-            saved
-        }
-        mutableStateOf(initial)
-    }
-    var familyId by remember {
-        mutableStateOf(prefs.getString("family_id", FirebaseRelayConfig.DEFAULT_FAMILY_ID) ?: FirebaseRelayConfig.DEFAULT_FAMILY_ID)
-    }
-    val authSecret = FirebaseRelayConfig.DEFAULT_FIREBASE_AUTH_SECRET
+    val firebaseDbUrl = remember { if (monitorRelayReady()) monitorRelayUrl(context) else "" }
+    val familyId = remember { pairingStore.familyId.orEmpty() }
+    val authSecret = remember { monitorRelaySession(context) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var statusBanner by remember { mutableStateOf("Connecting to Firebase Realtime Database...") }
     var downloadStatusNote by remember { mutableStateOf("") }
-    var latestPayload by remember { mutableStateOf<TelemetryPayload?>(null) }
+    var latestPayload by remember { mutableStateOf<TelemetryPayload?>(MonitorVault.load(context)) }
 
     suspend fun refreshFromFirebase() {
         if (!FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl)) {
-            statusBanner = "Paste your Firebase Realtime DB URL in Settings."
+            statusBanner = RELAY_NOT_CONFIGURED
             return
         }
         val res = withContext(Dispatchers.IO) {
-            FirebaseRealtimeRelayClient.fetchLatestTelemetryPayload(firebaseDbUrl, authSecret, familyId)
+            FirebaseRealtimeRelayClient.fetchEnvelope(firebaseDbUrl, authSecret, familyId)
         }
-        if (res.isSuccess) {
-            val payload = res.getOrNull()
-            if (payload != null) {
-                latestPayload = payload
-                val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(payload.generatedAtUtcMs))
-                statusBanner = "● Live ($timeStr) • 5m Auto-Sync Active • ${payload.revocationReasonNote ?: "Online"}"
-            } else {
-                statusBanner = "Connected ($familyId) • Waiting for Agent first sync..."
-            }
-        } else {
+        if (res.isFailure) {
             statusBanner = "Firebase Error: ${res.exceptionOrNull()?.message}"
+            return
+        }
+        val fetched = res.getOrNull()
+        if (fetched == null) {
+            if (latestPayload == null) statusBanner = "Connected • Waiting for the child's next sync..."
+            return
+        }
+
+        // Verify the child's signature, decrypt, and reject replays/misaddressed envelopes. Only then is it shown.
+        val opened = withContext(Dispatchers.IO) {
+            runCatching {
+                val childSigning = pairingStore.peerSigningPublicKey ?: throw SecurityException("No paired child key")
+                EnvelopePolicy.openFromPairedChild(
+                    envelope = fetched.envelope,
+                    pairedChildDeviceId = pairingStore.peerDeviceId ?: throw SecurityException("No paired child"),
+                    ownParentDeviceId = pairingStore.ownDeviceId,
+                    childSigningPublicKey = DeviceKeyManager.parseEcPublicKey(childSigning),
+                    parentEncryptionPrivateKey = DeviceKeyManager(context).encryptionPrivateKey(),
+                    lastAcceptedSequence = pairingStore.lastAcceptedSequence
+                )
+            }
+        }
+        val payload = opened.getOrNull()
+        if (payload != null) {
+            pairingStore.recordAcceptedSequence(fetched.envelope.aad.monotonicSequenceNumber)
+            MonitorVault.save(context, payload)
+            latestPayload = payload
+            // The relay copy has been verified and stored locally; remove it (only if still the version we read).
+            withContext(Dispatchers.IO) {
+                FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
+            }
+            val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(payload.generatedAtUtcMs))
+            statusBanner = "● Live ($timeStr) • End-to-end encrypted • ${payload.revocationReasonNote ?: "Online"}"
+        } else {
+            // Forged, replayed or corrupt: discard it so the child's real next upload is not blocked.
+            withContext(Dispatchers.IO) {
+                FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
+            }
+            statusBanner = "Ignored an envelope that failed verification (${opened.exceptionOrNull()?.message ?: "unknown"})"
         }
     }
 
@@ -282,16 +307,22 @@ fun ParentMonitorDashboardScreen() {
     ) {
         scope.launch {
             statusBanner = "Sending '$label' command to Agent..."
-            val cmd = RemoteParentCommand(
-                commandId = "cmd_" + UUID.randomUUID().toString().take(8),
-                action = action,
-                requestedAtUtcMs = System.currentTimeMillis(),
-                geofenceLat = geofenceLat,
-                geofenceLng = geofenceLng,
-                geofenceRadiusMeters = geofenceRadius
-            )
             val res = withContext(Dispatchers.IO) {
-                FirebaseRealtimeRelayClient.sendRemoteCommand(firebaseDbUrl, authSecret, familyId, cmd)
+                runCatching {
+                    val cmd = RemoteParentCommand(
+                        commandId = "cmd_" + UUID.randomUUID().toString().take(8),
+                        action = action,
+                        requestedAtUtcMs = System.currentTimeMillis(),
+                        familyId = familyId,
+                        childDeviceId = pairingStore.peerDeviceId.orEmpty(),
+                        geofenceLat = geofenceLat,
+                        geofenceLng = geofenceLng,
+                        geofenceRadiusMeters = geofenceRadius
+                    )
+                    // Signed with this phone's Keystore key; the child rejects anything not signed by its paired parent.
+                    val signed = ParentCommandSigner.sign(cmd, DeviceKeyManager(context).signingPrivateKey())
+                    FirebaseRealtimeRelayClient.sendSignedCommand(firebaseDbUrl, authSecret, familyId, signed).getOrThrow()
+                }
             }
             if (res.isSuccess) {
                 statusBanner = "Command '$label' sent! Waiting ~4–6s for Agent response..."
@@ -303,7 +334,15 @@ fun ParentMonitorDashboardScreen() {
 
     LaunchedEffect(firebaseDbUrl, familyId) {
         while (isActive) {
-            if (FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl)) {
+            if (FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl) && familyId.isNotBlank()) {
+                // If the child ended the pairing, clear local state and return to the pairing screen.
+                val notice = withContext(Dispatchers.IO) {
+                    FirebaseRealtimeRelayClient.fetchUnpairNotice(firebaseDbUrl, authSecret, familyId)
+                }.getOrNull()
+                if (notice != null && notice.fromDeviceId == pairingStore.peerDeviceId) {
+                    onPeerUnpaired()
+                    return@LaunchedEffect
+                }
                 refreshFromFirebase()
             }
             delay(3500L)
@@ -524,27 +563,29 @@ fun ParentMonitorDashboardScreen() {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(text = "Firebase Realtime Database Settings", fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedTextField(
-                                        value = firebaseDbUrl,
-                                        onValueChange = {
-                                            firebaseDbUrl = it
-                                            prefs.edit().putString("firebase_db_url", it.trim()).apply()
-                                        },
-                                        label = { Text("Firebase DB URL") },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        singleLine = true
+                                    Text(
+                                        text = "Paired family: ${familyId.take(8)}…",
+                                        style = MaterialTheme.typography.bodySmall
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedTextField(
-                                        value = familyId,
-                                        onValueChange = {
-                                            familyId = it
-                                            prefs.edit().putString("family_id", it.trim()).apply()
-                                        },
-                                        label = { Text("Family Pairing ID") },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        singleLine = true
+                                    var storedCount by remember { mutableIntStateOf(MonitorVault.history(context).count()) }
+                                    Text(
+                                        text = "Stored on this phone only: $storedCount snapshots (kept 30 days, encrypted).",
+                                        style = MaterialTheme.typography.bodySmall
                                     )
+                                    OutlinedButton(
+                                        onClick = {
+                                            MonitorVault.clear(context)
+                                            latestPayload = null
+                                            storedCount = 0
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("Delete stored history") }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    OutlinedButton(
+                                        onClick = onUnpairClicked,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("Unpair this child") }
                                 }
                             }
                         }
@@ -797,7 +838,7 @@ fun ParentMonitorDashboardScreen() {
                                             val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(w.timestampUtcMs))
                                             val groupTag = if (w.isGroupConversation) " [Group]" else ""
                                             Text(
-                                                text = "💬 [$t] [${w.appName}$groupTag] ${w.senderOrContactTitle}:\n   \"${w.messageOrCallDetail}\"",
+                                                text = "💬 [$t] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 modifier = Modifier.padding(vertical = 4.dp)
                                             )

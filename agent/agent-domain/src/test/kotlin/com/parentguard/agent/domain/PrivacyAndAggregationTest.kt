@@ -61,3 +61,53 @@ class PrivacyAndAggregationTest {
         )
     }
 }
+
+class ConsentDefaultsAndPersistenceTest {
+    private class MemoryStore : ConsentStore {
+        var saved: Map<String, String> = emptyMap()
+        override fun load() = saved
+        override fun save(states: Map<String, String>) { saved = states }
+    }
+
+    @Test
+    fun `nothing is collected until the child switches a module on`() {
+        val sm = ConsentStateMachine()
+        CapabilityModule.entries.forEach { module ->
+            assertEquals(ConsentGrantState.NOT_CONFIGURED, sm.moduleStates.value[module])
+            assertFalse(sm.isCollectionAllowed(module, currentlyHasOsPermission = true))
+        }
+    }
+
+    @Test
+    fun `consent needs both the child's choice and the OS permission`() {
+        val sm = ConsentStateMachine()
+        sm.onChildGrantedModule(CapabilityModule.APP_USAGE_SUMMARIES, androidOsPermissionGranted = true)
+        assertTrue(sm.isCollectionAllowed(CapabilityModule.APP_USAGE_SUMMARIES, currentlyHasOsPermission = true))
+        assertFalse(sm.isCollectionAllowed(CapabilityModule.APP_USAGE_SUMMARIES, currentlyHasOsPermission = false))
+    }
+
+    @Test
+    fun `choices survive a restart and a pause stays paused`() {
+        val store = MemoryStore()
+        ConsentStateMachine(store).apply {
+            onChildGrantedModule(CapabilityModule.DEVICE_STATUS_BATTERY, true)
+            onChildGrantedModule(CapabilityModule.APP_USAGE_SUMMARIES, true)
+            onChildPausedModuleInApp(CapabilityModule.APP_USAGE_SUMMARIES)
+        }
+        val restarted = ConsentStateMachine(store)
+        assertEquals(ConsentGrantState.ACTIVE_GRANTED, restarted.moduleStates.value[CapabilityModule.DEVICE_STATUS_BATTERY])
+        assertEquals(ConsentGrantState.PAUSED_BY_CHILD, restarted.moduleStates.value[CapabilityModule.APP_USAGE_SUMMARIES])
+        assertEquals(ConsentGrantState.NOT_CONFIGURED, restarted.moduleStates.value[CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN])
+        assertTrue(ConsentStateMachine.isConsentActive(store, CapabilityModule.DEVICE_STATUS_BATTERY))
+        assertFalse(ConsentStateMachine.isConsentActive(store, CapabilityModule.APP_USAGE_SUMMARIES))
+    }
+
+    @Test
+    fun `an unknown saved value falls back to not configured`() {
+        val store = MemoryStore().apply { saved = mapOf("DEVICE_STATUS_BATTERY" to "SOMETHING_ELSE") }
+        assertEquals(
+            ConsentGrantState.NOT_CONFIGURED,
+            ConsentStateMachine(store).moduleStates.value[CapabilityModule.DEVICE_STATUS_BATTERY]
+        )
+    }
+}

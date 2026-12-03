@@ -3,11 +3,20 @@ name: Build ParentGuard Direct-Install APKs
 on:
   push:
     branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   assemble-apks:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -26,10 +35,75 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Check relay settings are provided
+        env:
+          PARENTGUARD_FIREBASE_DB_URL: ${{ secrets.PARENTGUARD_FIREBASE_DB_URL }}
+          PARENTGUARD_FIREBASE_API_KEY: ${{ secrets.PARENTGUARD_FIREBASE_API_KEY }}
+        run: |
+          if [ -z "$PARENTGUARD_FIREBASE_DB_URL" ] || [ -z "$PARENTGUARD_FIREBASE_API_KEY" ]; then
+            echo "::warning::Relay secrets are not set (they are also unavailable to pull requests from forks); the APKs will build but refuse to pair. See README 'Relay setup'."
+          fi
+
       - name: Verify Privacy & Anti-Stalkerware Invariants
         run: gradle verifyPrivacyAndManifestInvariants
 
+      - name: Unit tests (crypto, pairing, relay client, consent, transparency ledger, parent history)
+        run: >
+          gradle
+          :core:core-protocol:test
+          :core:core-crypto:testDebugUnitTest
+          :core:core-network:testDebugUnitTest
+          :monitor:monitor-domain:test
+          :agent:agent-domain:test
+          :agent:agent-data:testDebugUnitTest
+          --stacktrace
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore
+
+      - name: Android Lint (child agent and parent monitor)
+        run: gradle :agent:app-agent:lintDebug :monitor:app-monitor:lintDebug --stacktrace
+
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-reports
+          path: |
+            agent/app-agent/build/reports/lint-results-debug.*
+            monitor/app-monitor/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+
+      - name: Fail on security lint findings
+        run: |
+          # General lint findings are reported in the artifact above. These checks are security-relevant and always fatal.
+          SECURITY_IDS='ExportedService|ExportedReceiver|ExportedContentProvider|AllowBackup|HardcodedDebugMode|TrustAllX509TrustManager|BadHostnameVerifier|SetJavaScriptEnabled|UnprotectedSMSBroadcastReceiver|WorldReadableFiles|WorldWriteableFiles|UnsafeIntentLaunch|InsecureBaseConfiguration|CleartextTrafficPermitted|CustomX509TrustManager'
+          status=0
+          for report in agent/app-agent/build/reports/lint-results-debug.xml monitor/app-monitor/build/reports/lint-results-debug.xml; do
+            if [ ! -f "$report" ]; then
+              echo "::error::Lint report $report was not produced"
+              status=1
+              continue
+            fi
+            # In lint's XML each <issue> lists its attributes one per line, so match the id line.
+            if grep -E "^[[:space:]]+id=\"($SECURITY_IDS)\"" "$report"; then
+              echo "::error::Security lint findings in $report"
+              status=1
+            fi
+          done
+          exit $status
+
       - name: Assemble Child Device Agent & Parent Monitor Debug APKs
+        env:
+          PARENTGUARD_FIREBASE_DB_URL: ${{ secrets.PARENTGUARD_FIREBASE_DB_URL }}
+          PARENTGUARD_FIREBASE_API_KEY: ${{ secrets.PARENTGUARD_FIREBASE_API_KEY }}
         run: gradle :agent:app-agent:assembleDebug :monitor:app-monitor:assembleDebug --stacktrace
 
       - name: Upload Child Device Agent APK

@@ -14,6 +14,12 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        // Relay settings come from Gradle properties or environment variables, never from source control.
+        // See README "Relay setup". Empty values build fine, but the app then refuses to pair.
+        fun relaySetting(property: String, env: String): String =
+            ((project.findProperty(property) as String?) ?: System.getenv(env) ?: "").trim().replace("\"", "").replace("\\", "")
+        buildConfigField("String", "RELAY_DB_URL", "\"${relaySetting("parentguard.firebaseDbUrl", "PARENTGUARD_FIREBASE_DB_URL")}\"")
+        buildConfigField("String", "RELAY_API_KEY", "\"${relaySetting("parentguard.firebaseApiKey", "PARENTGUARD_FIREBASE_API_KEY")}\"")
     }
 
     compileOptions {
@@ -24,8 +30,18 @@ android {
         jvmTarget = "17"
     }
 
+    lint {
+        // The first lint run on this project has no baseline, so general findings are reported (see the lint
+        // artifact in CI) but do not stop the build. The security checks listed in the workflow DO stop it.
+        abortOnError = false
+        xmlReport = true
+        htmlReport = true
+        checkDependencies = true
+    }
+
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -45,4 +61,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    // QR scanning for the pairing ceremony
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

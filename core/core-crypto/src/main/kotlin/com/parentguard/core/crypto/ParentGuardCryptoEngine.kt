@@ -19,7 +19,6 @@ import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.abs
 
 /**
  * Provides the cryptographic primitives for ParentGuard:
@@ -46,11 +45,17 @@ object ParentGuardCryptoEngine {
         childSigningPubKey: ByteArray,
         sessionNonce: String
     ): String {
-        val ikm = parentEncryptionPubKey + parentSigningPubKey + childEncryptionPubKey + childSigningPubKey
+        // Length-prefix each key so different key splits can never produce the same input.
+        val ikm = listOf(
+            parentEncryptionPubKey, parentSigningPubKey, childEncryptionPubKey, childSigningPubKey
+        ).fold(ByteArray(0)) { acc, key ->
+            acc + ByteBuffer.allocate(4).putInt(key.size).array() + key
+        }
         val prk = hmacSha256(sessionNonce.toByteArray(StandardCharsets.UTF_8), ikm)
         val okm = hmacSha256(prk, "PG-SAS-V1".toByteArray(StandardCharsets.UTF_8) + byteArrayOf(0x01))
-        val rawInt = abs(ByteBuffer.wrap(okm, 0, 4).int) % 1_000_000
-        return String.format("%06d", rawInt)
+        // Mask the sign bit instead of abs(): abs(Int.MIN_VALUE) is still negative.
+        val rawInt = (ByteBuffer.wrap(okm, 0, 4).int and 0x7fffffff) % 1_000_000
+        return String.format(java.util.Locale.ROOT, "%06d", rawInt)
     }
 
     /**

@@ -12,9 +12,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.location.Geocoder
-import android.location.Location
-import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
@@ -23,14 +20,14 @@ import android.os.Process
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.content.ContextCompat
+import com.parentguard.agent.domain.ConsentStateMachine
 import com.parentguard.agent.domain.RawUsageTransitionEvent
 import com.parentguard.agent.domain.UsageEventsBucketCalculator
+import com.parentguard.core.protocol.CapabilityModule
 import com.parentguard.core.protocol.ChargePlugType
 import com.parentguard.core.protocol.DailyAppUsageSummary
 import com.parentguard.core.protocol.DeviceStatusSnapshot
-import com.parentguard.core.protocol.GeofenceConfig
 import com.parentguard.core.protocol.HourlyNotificationSummary
-import com.parentguard.core.protocol.LocationPointRecord
 import com.parentguard.core.protocol.NetworkTransportType
 import com.parentguard.core.protocol.NotificationCountEntry
 import com.parentguard.core.protocol.WhatsAppActivityRecord
@@ -40,7 +37,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 class DeviceStatusCollector(private val context: Context) {
 
@@ -85,87 +81,6 @@ class DeviceStatusCollector(private val context: Context) {
             isStatusBannerVisible = isStatusBannerCurrentlyVisible,
             autoSyncIntervalMinutes = 5
         )
-    }
-}
-
-/**
- * Capability 7: Real-Time GPS / Network Location & Geofence Collector.
- * Captures current geographical coordinates, reverse-geocodes the street address via Android Geocoder,
- * evaluates distance against the active Geofence radius, and maintains a rolling location history.
- */
-class LocationAndGeofenceCollector(private val context: Context) {
-
-    companion object {
-        private val locationHistory = CopyOnWriteArrayList<LocationPointRecord>()
-
-        fun getLocationHistory(): List<LocationPointRecord> = locationHistory.toList()
-    }
-
-    fun hasLocationPermission(): Boolean {
-        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        return fine || coarse
-    }
-
-    @SuppressLint("MissingPermission")
-    fun recordCurrentLocation(geofence: GeofenceConfig?): List<LocationPointRecord> {
-        if (!hasLocationPermission()) return locationHistory.toList()
-
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val providers = listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        )
-        var bestLocation: Location? = null
-        for (provider in providers) {
-            val loc = runCatching { lm.getLastKnownLocation(provider) }.getOrNull() ?: continue
-            if (bestLocation == null || loc.time > bestLocation.time) {
-                bestLocation = loc
-            }
-        }
-
-        val loc = bestLocation ?: return locationHistory.toList()
-        val addressText = runCatching {
-            @Suppress("DEPRECATION")
-            val results = Geocoder(context, Locale.getDefault()).getFromLocation(loc.latitude, loc.longitude, 1)
-            results?.firstOrNull()?.getAddressLine(0) ?: "${loc.latitude}, ${loc.longitude}"
-        }.getOrDefault("${loc.latitude}, ${loc.longitude}")
-
-        var distanceMeters = 0f
-        var geofenceState = "INSIDE_SAFE_ZONE"
-        if (geofence != null && geofence.enabled && (geofence.centerLatitude != 0.0 || geofence.centerLongitude != 0.0)) {
-            val out = FloatArray(1)
-            Location.distanceBetween(
-                geofence.centerLatitude,
-                geofence.centerLongitude,
-                loc.latitude,
-                loc.longitude,
-                out
-            )
-            distanceMeters = out[0]
-            geofenceState = if (distanceMeters <= geofence.radiusMeters) {
-                "INSIDE_SAFE_ZONE (${geofence.label})"
-            } else {
-                "OUTSIDE_GEOFENCE_ALERT (${distanceMeters.toInt()}m from ${geofence.label})"
-            }
-        }
-
-        val point = LocationPointRecord(
-            timestampUtcMs = System.currentTimeMillis(),
-            latitude = loc.latitude,
-            longitude = loc.longitude,
-            accuracyMeters = loc.accuracy,
-            streetAddress = addressText,
-            geofenceStatus = geofenceState,
-            distanceFromHomeMeters = distanceMeters
-        )
-
-        locationHistory.add(0, point)
-        while (locationHistory.size > 30) {
-            locationHistory.removeAt(locationHistory.lastIndex)
-        }
-        return locationHistory.toList()
     }
 }
 
@@ -283,8 +198,27 @@ class OptInNotificationListenerService : NotificationListenerService() {
             return snapshot
         }
 
+        /** Forgets everything collected so far (used when the child pauses or revokes this module). */
+        fun clearCollected() {
+            hourlyCounts.clear()
+            packageLabels.clear()
+            recentNotificationLog.clear()
+        }
+
         internal fun recordStatusBarNotification(context: Context, sbn: StatusBarNotification) {
             if (sbn.packageName == context.packageName || sbn.packageName == "android" || sbn.packageName == "com.android.systemui") return
+
+            // Android lets the listener see every notification once access is on; the child's in-app choice decides
+            // whether anything is kept at all.
+            if (!ConsentStateMachine.isConsentActive(SharedPrefsConsentStore(context), CapabilityModule.NOTIFICATION_METADATA)) {
+                clearCollected()
+                return
+            }
+            // Keep only the last 48 hours of per-hour counts.
+            val oldestKept = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH':00Z'")
+                .withZone(ZoneId.of("UTC"))
+                .format(Instant.ofEpochMilli(System.currentTimeMillis() - 48L * 3600L * 1000L))
+            hourlyCounts.keys.removeIf { it < oldestKept }
 
             val category = sbn.notification.category ?: Notification.CATEGORY_STATUS
             val pm = context.packageManager
@@ -305,7 +239,6 @@ class OptInNotificationListenerService : NotificationListenerService() {
             val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val text = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
                 ?: extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-            val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
 
             if (title.isEmpty() && text.isEmpty()) return
 
@@ -334,8 +267,10 @@ class OptInNotificationListenerService : NotificationListenerService() {
                     WhatsAppEventType.APP_NOTIFICATION
             }
 
+            // Message content is read only to classify the event (for example "missed call") and is never kept
+            // or sent: the record holds the app, the kind of event and the time, as the child was told.
             val duplicate = recentNotificationLog.any {
-                it.senderOrContactTitle == title && it.messageOrCallDetail == text &&
+                it.packageName == sbn.packageName && it.eventType == eventType &&
                     kotlin.math.abs(it.timestampUtcMs - sbn.postTime) < 2000L
             }
             if (!duplicate) {
@@ -344,9 +279,9 @@ class OptInNotificationListenerService : NotificationListenerService() {
                     WhatsAppActivityRecord(
                         eventType = eventType,
                         timestampUtcMs = sbn.postTime,
-                        senderOrContactTitle = title.ifEmpty { appLabel },
-                        messageOrCallDetail = text,
-                        isGroupConversation = subText.isNotEmpty() || title.contains(":"),
+                        senderOrContactTitle = appLabel,
+                        messageOrCallDetail = "",
+                        isGroupConversation = false,
                         appName = appLabel,
                         packageName = sbn.packageName
                     )

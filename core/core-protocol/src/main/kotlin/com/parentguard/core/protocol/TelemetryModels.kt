@@ -4,13 +4,12 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 enum class CapabilityModule(val displayName: String, val isOptIn: Boolean) {
-    DEVICE_STATUS_BATTERY("Device Status, Battery & 5m Auto-Sync", isOptIn = false),
-    APP_USAGE_SUMMARIES("App Usage & Browser Activity", isOptIn = false),
-    NOTIFICATION_METADATA("Social Media (WhatsApp, IG, FB, Snap, LINE)", isOptIn = false),
-    TELECOM_SMS_CALL_METADATA("Call Logs, Call Audio Files & SMS (incl. Cached)", isOptIn = false),
-    STORAGE_MEDIA_ACCESS("Camera Pictures & Media Files", isOptIn = false),
-    PRE_AUTHORIZED_CAMERA_CHECKIN("Remote Front/Back Camera Check-In", isOptIn = false),
-    LOCATION_AND_GEOFENCE("Real-Time Location History & Geofence", isOptIn = false)
+    DEVICE_STATUS_BATTERY("Device status, battery & 5-minute sync", isOptIn = true),
+    APP_USAGE_SUMMARIES("App usage totals", isOptIn = true),
+    NOTIFICATION_METADATA("Notification counts per app (no message content)", isOptIn = true),
+    TELECOM_SMS_CALL_METADATA("Call & SMS details: who and when, never message text", isOptIn = true),
+    STORAGE_MEDIA_ACCESS("Recent photo entries", isOptIn = true),
+    PRE_AUTHORIZED_CAMERA_CHECKIN("Camera photo (you approve every request)", isOptIn = true)
 }
 
 @Serializable
@@ -226,7 +225,19 @@ data class RemoteParentCommand(
     val commandId: String = "",
     val action: String = "SYNC_ALL",
     val requestedAtUtcMs: Long = 0L,
+    val familyId: String = "",
+    val childDeviceId: String = "",
     val geofenceLat: Double? = null,
     val geofenceLng: Double? = null,
     val geofenceRadiusMeters: Float? = null
+)
+
+/**
+ * A [RemoteParentCommand] serialized to [commandJson] and signed by the parent's Keystore key, so the child can
+ * reject commands forged by anyone who merely knows the family id or can write to the relay.
+ */
+@Serializable
+data class SignedParentCommand(
+    val commandJson: String = "",
+    val signatureBase64: String = ""
 )
