@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -51,9 +51,11 @@ import com.parentguard.core.crypto.EnvelopePolicy
 import com.parentguard.core.crypto.PairingStore
 import com.parentguard.core.crypto.ParentCommandSigner
 import com.parentguard.core.network.FirebaseRealtimeRelayClient
+import com.parentguard.core.protocol.FullTelecomRecord
 import com.parentguard.core.protocol.RemoteParentCommand
 import com.parentguard.core.protocol.TelecomEventType
 import com.parentguard.core.protocol.TelemetryPayload
+import com.parentguard.core.protocol.WhatsAppActivityRecord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -84,8 +86,8 @@ class MonitorMainActivity : ComponentActivity() {
 }
 
 /**
- * Helper to save individual Base64 JPEG photos or full daily ZIP archives into the Admin phone's
- * public Downloads/ParentGuard folder using MediaStore (Android 10+ scoped-storage safe).
+ * Saves individual photos, or a full report ZIP, into this phone's own Downloads/ParentGuard folder
+ * using MediaStore (Android 10+ scoped-storage safe). Nothing here reaches outside this phone.
  */
 object AdminMediaDownloadHelper {
 
@@ -119,7 +121,6 @@ object AdminMediaDownloadHelper {
                 outFile.absolutePath
             }
         }.getOrElse { e ->
-            // Fallback to app external files dir if MediaStore fails
             val fallbackDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "ParentGuard")
             fallbackDir.mkdirs()
             val outFile = File(fallbackDir, fileName)
@@ -136,40 +137,36 @@ object AdminMediaDownloadHelper {
 
     fun exportFullDayActivityZip(context: Context, payload: TelemetryPayload): String {
         val dateStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val zipFileName = "ParentGuard_Daily_Activity_$dateStamp.zip"
+        val zipFileName = "ParentGuard_Activity_$dateStamp.zip"
         val baos = ByteArrayOutputStream()
 
         ZipOutputStream(baos).use { zos ->
-            // 1. Add Human-Readable Full Day Activity Report
             val reportText = buildHumanReadableReport(payload)
-            zos.putNextEntry(ZipEntry("Daily_Activity_Report.txt"))
+            zos.putNextEntry(ZipEntry("Activity_Report.txt"))
             zos.write(reportText.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
-            // 2. Add Raw Telemetry JSON
             val rawJson = prettyJson.encodeToString(payload)
             zos.putNextEntry(ZipEntry("telemetry_raw.json"))
             zos.write(rawJson.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
-            // 3. Add All Captured Front/Back Camera Photos
             payload.cameraCheckInSnapshots.forEachIndexed { idx, snap ->
                 runCatching {
                     val bytes = Base64.getDecoder().decode(snap.jpegBase64)
-                    val entryName = "camera_captures/${idx + 1}_${snap.lensFacing.name}_${snap.captureId}.jpg"
+                    val entryName = "camera_photos/${idx + 1}_${snap.lensFacing.name}_${snap.captureId}.jpg"
                     zos.putNextEntry(ZipEntry(entryName))
                     zos.write(bytes)
                     zos.closeEntry()
                 }
             }
 
-            // 4. Add All Storage / Gallery Camera Pictures
             payload.storageSummary?.lastFiveCameraPictures?.forEachIndexed { idx, photo ->
                 val b64 = photo.thumbnailJpegBase64
                 if (!b64.isNullOrEmpty()) {
                     runCatching {
                         val bytes = Base64.getDecoder().decode(b64)
-                        val entryName = "storage_photos/${idx + 1}_${photo.fileName}"
+                        val entryName = "gallery_photos/${idx + 1}_${photo.fileName}"
                         zos.putNextEntry(ZipEntry(entryName))
                         zos.write(bytes)
                         zos.closeEntry()
@@ -184,48 +181,39 @@ object AdminMediaDownloadHelper {
     private fun buildHumanReadableReport(p: TelemetryPayload): String = buildString {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
         appendLine("================================================================")
-        appendLine(" PARENTGUARD ADMIN — FULL DAY ACTIVITY & MEDIA REPORT")
+        appendLine(" PARENTGUARD — ACTIVITY REPORT")
         appendLine(" Generated: ${fmt.format(Date(p.generatedAtUtcMs))}")
         appendLine("================================================================")
         appendLine()
 
         p.deviceStatus?.let { ds ->
-            appendLine("[1. DEVICE STATUS & BATTERY]")
+            appendLine("[DEVICE STATUS]")
             appendLine("  Battery: ${ds.batteryPercentage}% (Charging: ${ds.isCharging}, Plug: ${ds.chargePlugType})")
-            appendLine("  Network: ${ds.networkTransport} | Auto-Sync Interval: ${ds.autoSyncIntervalMinutes} mins")
+            appendLine("  Network: ${ds.networkTransport}")
             appendLine()
         }
 
-        appendLine("[2. REAL-TIME LOCATION HISTORY & GEOFENCE (${p.locationHistory.size} points)]")
-        p.locationHistory.forEach { loc ->
-            appendLine("  - [${fmt.format(Date(loc.timestampUtcMs))}] ${loc.streetAddress}")
-            appendLine("    Coords: (${loc.latitude}, ${loc.longitude}) | Geofence: ${loc.geofenceStatus}")
+        appendLine("[APP USAGE]")
+        p.appUsageSummary?.aggregatedApps?.forEach { app ->
+            appendLine("  - ${app.appLabel} (${app.categoryName}): ${app.totalForegroundSeconds / 60} mins")
         }
         appendLine()
 
-        val events = p.telecomSummary?.events.orEmpty()
-        appendLine("[3. CALL LOGS & SMS MESSAGES (${events.size} records)]")
-        events.forEach { e ->
-            val name = e.contactName?.let { " ($it)" } ?: ""
-            val del = if (e.isDeletedFromHandset) " [DELETED ON HANDSET - RECOVERED]" else ""
-            val audio = e.callRecordingFileName?.let { " | Call Audio: $it" } ?: ""
-            if (!e.smsBodyText.isNullOrEmpty()) {
-                appendLine("  - [${fmt.format(Date(e.timestampUtcMs))}] ${e.eventType}$del: ${e.phoneNumber}$name -> \"${e.smsBodyText}\"")
-            } else {
-                appendLine("  - [${fmt.format(Date(e.timestampUtcMs))}] ${e.eventType}: ${e.phoneNumber}$name (Duration: ${e.durationSeconds}s)$audio")
-            }
-        }
-        appendLine()
-
-        appendLine("[4. SOCIAL MEDIA & APP NOTIFICATIONS (${p.whatsAppActivityLog.size} records)]")
+        appendLine("[NOTIFICATIONS (${p.whatsAppActivityLog.size})]")
         p.whatsAppActivityLog.forEach { w ->
             appendLine("  - [${fmt.format(Date(w.timestampUtcMs))}] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}")
         }
         appendLine()
 
-        appendLine("[5. DAILY APP & BROWSER USAGE]")
-        p.appUsageSummary?.aggregatedApps?.forEach { app ->
-            appendLine("  - ${app.appLabel} (${app.packageName}): ${app.totalForegroundSeconds / 60} mins")
+        val events = p.telecomSummary?.events.orEmpty()
+        appendLine("[CALLS & SMS — who and when only, never message text (${events.size} records)]")
+        events.forEach { e ->
+            val name = e.contactName?.let { " ($it)" } ?: ""
+            if (e.eventType == TelecomEventType.SMS_INCOMING || e.eventType == TelecomEventType.SMS_OUTGOING) {
+                appendLine("  - [${fmt.format(Date(e.timestampUtcMs))}] ${e.eventType}: ${e.phoneNumber}$name")
+            } else {
+                appendLine("  - [${fmt.format(Date(e.timestampUtcMs))}] ${e.eventType}: ${e.phoneNumber}$name (Duration: ${e.durationSeconds}s)")
+            }
         }
     }
 }
@@ -266,7 +254,6 @@ fun ParentMonitorDashboardScreen(
             return
         }
 
-        // Verify the child's signature, decrypt, and reject replays/misaddressed envelopes. Only then is it shown.
         val opened = withContext(Dispatchers.IO) {
             runCatching {
                 val childSigning = pairingStore.peerSigningPublicKey ?: throw SecurityException("No paired child key")
@@ -285,14 +272,12 @@ fun ParentMonitorDashboardScreen(
             pairingStore.recordAcceptedSequence(fetched.envelope.aad.monotonicSequenceNumber)
             MonitorVault.save(context, payload)
             latestPayload = payload
-            // The relay copy has been verified and stored locally; remove it (only if still the version we read).
             withContext(Dispatchers.IO) {
                 FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
             }
             val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(payload.generatedAtUtcMs))
             statusBanner = "Updated $timeStr · private, end-to-end encrypted"
         } else {
-            // Forged, replayed or corrupt: discard it so the child's real next upload is not blocked.
             withContext(Dispatchers.IO) {
                 FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
             }
@@ -300,13 +285,7 @@ fun ParentMonitorDashboardScreen(
         }
     }
 
-    fun sendParentCommand(
-        action: String,
-        label: String,
-        geofenceLat: Double? = null,
-        geofenceLng: Double? = null,
-        geofenceRadius: Float? = null
-    ) {
+    fun sendParentCommand(action: String) {
         scope.launch {
             statusBanner = "Sending your request…"
             val res = withContext(Dispatchers.IO) {
@@ -316,20 +295,16 @@ fun ParentMonitorDashboardScreen(
                         action = action,
                         requestedAtUtcMs = System.currentTimeMillis(),
                         familyId = familyId,
-                        childDeviceId = pairingStore.peerDeviceId.orEmpty(),
-                        geofenceLat = geofenceLat,
-                        geofenceLng = geofenceLng,
-                        geofenceRadiusMeters = geofenceRadius
+                        childDeviceId = pairingStore.peerDeviceId.orEmpty()
                     )
-                    // Signed with this phone's Keystore key; the child rejects anything not signed by its paired parent.
                     val signed = ParentCommandSigner.sign(cmd, DeviceKeyManager(context).signingPrivateKey())
                     FirebaseRealtimeRelayClient.sendSignedCommand(firebaseDbUrl, authSecret, familyId, signed).getOrThrow()
                 }
             }
-            if (res.isSuccess) {
-                statusBanner = "Request sent. Your child will be asked to approve it."
+            statusBanner = if (res.isSuccess) {
+                "Request sent. Your child will be asked to approve it."
             } else {
-                statusBanner = "Could not send: ${res.exceptionOrNull()?.message}"
+                "Could not send: ${res.exceptionOrNull()?.message}"
             }
         }
     }
@@ -337,7 +312,6 @@ fun ParentMonitorDashboardScreen(
     LaunchedEffect(firebaseDbUrl, familyId) {
         while (isActive) {
             if (FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl) && familyId.isNotBlank()) {
-                // If the child ended the pairing, clear local state and return to the pairing screen.
                 val notice = withContext(Dispatchers.IO) {
                     FirebaseRealtimeRelayClient.fetchUnpairNotice(firebaseDbUrl, authSecret, familyId)
                 }.getOrNull()
@@ -354,19 +328,14 @@ fun ParentMonitorDashboardScreen(
     val p = latestPayload
     val snaps = p?.cameraCheckInSnapshots.orEmpty()
     val galleryPhotos = p?.storageSummary?.lastFiveCameraPictures.orEmpty()
-    val locations = p?.locationHistory.orEmpty()
-    val socialLogs = p?.whatsAppActivityLog.orEmpty()
+    val appUsage = p?.appUsageSummary?.aggregatedApps.orEmpty()
+    val notifications = p?.whatsAppActivityLog.orEmpty()
     val allTelecom = p?.telecomSummary?.events.orEmpty()
     val smsList = allTelecom.filter { it.eventType == TelecomEventType.SMS_INCOMING || it.eventType == TelecomEventType.SMS_OUTGOING }
     val callList = allTelecom.filter { it.eventType != TelecomEventType.SMS_INCOMING && it.eventType != TelecomEventType.SMS_OUTGOING }
 
     Scaffold { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            // Top Admin Header & Quick Remote Bar
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -396,27 +365,14 @@ fun ParentMonitorDashboardScreen(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Remote Action Row: Front Cam, Rear Cam, Sync Now, Full Day ZIP Download
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Button(
-                        onClick = { sendParentCommand("CAPTURE_FRONT", "Front Camera") },
-                        modifier = Modifier.weight(1f)
-                    ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(onClick = { sendParentCommand("CAPTURE_FRONT") }, modifier = Modifier.weight(1f)) {
                         Text("Ask for front photo")
                     }
-                    Button(
-                        onClick = { sendParentCommand("CAPTURE_BACK", "Rear Camera") },
-                        modifier = Modifier.weight(1f)
-                    ) {
+                    Button(onClick = { sendParentCommand("CAPTURE_BACK") }, modifier = Modifier.weight(1f)) {
                         Text("Ask for back photo")
                     }
-                    OutlinedButton(
-                        onClick = { sendParentCommand("SYNC_ALL", "Instant Sync") },
-                        modifier = Modifier.weight(1f)
-                    ) {
+                    OutlinedButton(onClick = { sendParentCommand("SYNC_ALL") }, modifier = Modifier.weight(1f)) {
                         Text("Refresh")
                     }
                 }
@@ -428,505 +384,392 @@ fun ParentMonitorDashboardScreen(
                 )
             }
 
-            // Location is no longer collected, so there is no Location tab.
             val tabs = listOf(
-                0 to "Overview",
-                1 to "Photos (${snaps.size + galleryPhotos.size})",
-                3 to "Apps (${socialLogs.size})",
-                4 to "Calls & SMS (${allTelecom.size})"
+                "Overview",
+                "App usage (${appUsage.size})",
+                "Notifications (${notifications.size})",
+                "Calls (${callList.size})",
+                "SMS (${smsList.size})",
+                "Photos (${snaps.size + galleryPhotos.size})"
             )
             ScrollableTabRow(
-                selectedTabIndex = tabs.indexOfFirst { it.first == selectedTab }.coerceAtLeast(0),
+                selectedTabIndex = selectedTab,
                 edgePadding = 12.dp,
                 containerColor = androidx.compose.ui.graphics.Color.Transparent
             ) {
-                tabs.forEach { (index, title) ->
-                    Tab(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
-                        text = { Text(title) }
-                    )
+                tabs.forEachIndexed { index, title ->
+                    Tab(selected = selectedTab == index, onClick = { selectedTab = index }, text = { Text(title) })
                 }
             }
 
             LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
+                modifier = Modifier.fillMaxSize().padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 when (selectedTab) {
-                    0 -> {
-                        // TAB 0: OVERVIEW, TOTAL DOWNLOAD & FIREBASE SETTINGS
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Save a copy",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Save the latest activity report (calls, SMS, app activity, app usage) and photos your child shared as one ZIP file on this phone.",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Button(
-                                        onClick = {
-                                            val cur = latestPayload
-                                            if (cur == null) {
-                                                Toast.makeText(context, "Wait for Child phone data to sync first.", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                scope.launch {
-                                                    val path = withContext(Dispatchers.IO) {
-                                                        AdminMediaDownloadHelper.exportFullDayActivityZip(context, cur)
-                                                    }
-                                                    downloadStatusNote = path
-                                                    Toast.makeText(context, "Saved ZIP to $path", Toast.LENGTH_LONG).show()
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("Save report and photos (.zip)")
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedButton(
-                                        onClick = {
-                                            val cur = latestPayload
-                                            if (cur == null) {
-                                                Toast.makeText(context, "No media synced yet.", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                scope.launch {
-                                                    var savedCount = 0
-                                                    withContext(Dispatchers.IO) {
-                                                        cur.cameraCheckInSnapshots.forEach { s ->
-                                                            if (s.jpegBase64.isNotEmpty()) {
-                                                                AdminMediaDownloadHelper.savePhotoBase64ToDownloads(
-                                                                    context,
-                                                                    "Cam_${s.lensFacing.name}_${s.captureId}.jpg",
-                                                                    s.jpegBase64
-                                                                )
-                                                                savedCount++
-                                                            }
-                                                        }
-                                                        cur.storageSummary?.lastFiveCameraPictures?.forEach { g ->
-                                                            val thumbB64 = g.thumbnailJpegBase64
-                                                            if (!thumbB64.isNullOrEmpty()) {
-                                                                AdminMediaDownloadHelper.savePhotoBase64ToDownloads(
-                                                                    context,
-                                                                    "Gallery_${g.fileName}",
-                                                                    thumbB64
-                                                                )
-                                                                savedCount++
-                                                            }
-                                                        }
-                                                    }
-                                                    downloadStatusNote = "Downloaded $savedCount photos to Downloads/ParentGuard/"
-                                                    Toast.makeText(context, downloadStatusNote, Toast.LENGTH_LONG).show()
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("⬇ Download All Photos to Gallery/Downloads (${snaps.size + galleryPhotos.size})")
-                                    }
-                                }
+                    0 -> overviewTab(
+                        context, scope, p, snaps.size + galleryPhotos.size, appUsage.size, notifications.size,
+                        smsList.size, callList.size, familyId,
+                        onSaveZip = { cur ->
+                            scope.launch {
+                                val path = withContext(Dispatchers.IO) { AdminMediaDownloadHelper.exportFullDayActivityZip(context, cur) }
+                                downloadStatusNote = path
+                                Toast.makeText(context, "Saved ZIP to $path", Toast.LENGTH_LONG).show()
                             }
-                        }
-
-                        // Summary Scorecard
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(text = "Live Target Device Summary", fontWeight = FontWeight.Bold)
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    val ds = p?.deviceStatus
-                                    Text(
-                                        text = "• Battery: ${ds?.batteryPercentage ?: "--"}% (${if (ds?.isCharging == true) ds.chargePlugType.name else "Unplugged"}) • Network: ${ds?.networkTransport?.name ?: "--"}\n" +
-                                            "• Auto-Sync: Every ${ds?.autoSyncIntervalMinutes ?: 5} minutes\n" +
-                                            "• Latest Location: ${locations.firstOrNull()?.streetAddress ?: "Waiting for GPS..."}\n" +
-                                            "• Geofence Status: ${locations.firstOrNull()?.geofenceStatus ?: "Active"}\n" +
-                                            "• Captured Camera Photos: ${snaps.size} | Gallery Photos: ${galleryPhotos.size}\n" +
-                                            "• Social Media Logs: ${socialLogs.size} | SMS: ${smsList.size} | Calls: ${callList.size}",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            }
-                        }
-
-                        // App & Browser Usage Card
-                        item {
-                            val apps = p?.appUsageSummary?.aggregatedApps.orEmpty()
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(text = "Daily App & Browser Usage (${apps.size} apps)", fontWeight = FontWeight.Bold)
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    if (apps.isEmpty()) {
-                                        Text(
-                                            text = "Enable '3. Usage & Browser' on Agent phone to view screen time & browser sessions.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        apps.take(15).forEach { app ->
-                                            Text(
-                                                text = "• ${app.appLabel} (${app.categoryName}): ${app.totalForegroundSeconds / 60} mins",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
+                        },
+                        onDownloadPhotos = { cur ->
+                            scope.launch {
+                                var savedCount = 0
+                                withContext(Dispatchers.IO) {
+                                    cur.cameraCheckInSnapshots.forEach { s ->
+                                        if (s.jpegBase64.isNotEmpty()) {
+                                            AdminMediaDownloadHelper.savePhotoBase64ToDownloads(context, "Cam_${s.lensFacing.name}_${s.captureId}.jpg", s.jpegBase64)
+                                            savedCount++
+                                        }
+                                    }
+                                    cur.storageSummary?.lastFiveCameraPictures?.forEach { g ->
+                                        val b64 = g.thumbnailJpegBase64
+                                        if (!b64.isNullOrEmpty()) {
+                                            AdminMediaDownloadHelper.savePhotoBase64ToDownloads(context, "Gallery_${g.fileName}", b64)
+                                            savedCount++
                                         }
                                     }
                                 }
+                                downloadStatusNote = "Downloaded $savedCount photos to Downloads/ParentGuard/"
+                                Toast.makeText(context, downloadStatusNote, Toast.LENGTH_LONG).show()
                             }
-                        }
+                        },
+                        onDeleteHistory = { latestPayload = null },
+                        onUnpairClicked = onUnpairClicked
+                    )
+                    1 -> appUsageTab(appUsage)
+                    2 -> notificationsTab(notifications)
+                    3 -> callsTab(callList)
+                    4 -> smsTab(smsList)
+                    5 -> photosTab(context, scope, snaps, galleryPhotos) { downloadStatusNote = it }
+                }
+            }
+        }
+    }
+}
 
-                        // Firebase Connection Settings
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(text = "Connection and stored data", fontWeight = FontWeight.Bold)
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = "Paired family: ${familyId.take(8)}…",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    var storedCount by remember { mutableIntStateOf(MonitorVault.history(context).count()) }
-                                    Text(
-                                        text = "Stored on this phone only: $storedCount snapshots (kept 30 days, encrypted).",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    OutlinedButton(
-                                        onClick = {
-                                            MonitorVault.clear(context)
-                                            latestPayload = null
-                                            storedCount = 0
-                                        },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) { Text("Delete stored history") }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedButton(
-                                        onClick = onUnpairClicked,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) { Text("Unpair this child") }
-                                }
+private fun LazyListScope.overviewTab(
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    p: TelemetryPayload?,
+    photoCount: Int,
+    appCount: Int,
+    notificationCount: Int,
+    smsCount: Int,
+    callCount: Int,
+    familyId: String,
+    onSaveZip: (TelemetryPayload) -> Unit,
+    onDownloadPhotos: (TelemetryPayload) -> Unit,
+    onDeleteHistory: () -> Unit,
+    onUnpairClicked: () -> Unit
+) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Save a copy", fontWeight = FontWeight.Bold)
+                Text(
+                    text = "Save the latest report (app usage, notifications, calls, SMS metadata) and photos as one file on this phone.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val cur = p
+                        if (cur == null) {
+                            Toast.makeText(context, "Wait for your child's phone to sync first.", Toast.LENGTH_SHORT).show()
+                        } else {
+                            onSaveZip(cur)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Save report and photos (.zip)") }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cur = p
+                        if (cur == null) Toast.makeText(context, "No photos synced yet.", Toast.LENGTH_SHORT).show()
+                        else onDownloadPhotos(cur)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Download all photos ($photoCount)") }
+            }
+        }
+    }
+
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Device status", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                val ds = p?.deviceStatus
+                Text(
+                    text = "Battery: ${ds?.batteryPercentage ?: "--"}% (${if (ds?.isCharging == true) ds.chargePlugType.name else "Unplugged"})\n" +
+                        "Network: ${ds?.networkTransport?.name ?: "--"}\n" +
+                        "Photos: $photoCount · Notifications: $notificationCount · SMS: $smsCount · Calls: $callCount · Apps tracked: $appCount",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+    }
+
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(text = "Connection and stored data", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = "Paired family: ${familyId.take(8)}…", style = MaterialTheme.typography.bodySmall)
+                Spacer(modifier = Modifier.height(6.dp))
+                var storedCount by remember { mutableIntStateOf(MonitorVault.history(context).count()) }
+                Text(
+                    text = "Stored on this phone only: $storedCount snapshots (kept 30 days, encrypted).",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedButton(
+                    onClick = {
+                        MonitorVault.clear(context)
+                        onDeleteHistory()
+                        storedCount = 0
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Delete stored history") }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(onClick = onUnpairClicked, modifier = Modifier.fillMaxWidth()) { Text("Unpair this child") }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.appUsageTab(apps: List<com.parentguard.core.protocol.AppUsageEntry>) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "App & browser usage (${apps.size} apps)", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                if (apps.isEmpty()) {
+                    Text(
+                        text = "Nothing yet. Ask your child to switch on \"App usage\" on their phone.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    apps.sortedByDescending { it.totalForegroundSeconds }.forEach { app ->
+                        Text(
+                            text = "${app.appLabel} (${app.categoryName}) — ${app.totalForegroundSeconds / 60} min",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.notificationsTab(notifications: List<WhatsAppActivityRecord>) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Notifications (${notifications.size})", fontWeight = FontWeight.Bold)
+                Text(
+                    text = "App and event type only — never the message text.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                if (notifications.isEmpty()) {
+                    Text(
+                        text = "Nothing yet. Ask your child to switch on \"Notifications\" on their phone.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    notifications.forEach { w ->
+                        val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(w.timestampUtcMs))
+                        Text(
+                            text = "[$t] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.callsTab(calls: List<FullTelecomRecord>) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Calls (${calls.size})", fontWeight = FontWeight.Bold)
+                Text(text = "Who and when only. No call recordings.", style = MaterialTheme.typography.bodySmall)
+                Spacer(modifier = Modifier.height(8.dp))
+                if (calls.isEmpty()) {
+                    Text(
+                        text = "Nothing yet. Ask your child to switch on \"Calls & SMS\" on their phone.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    calls.forEach { e ->
+                        val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(e.timestampUtcMs))
+                        val namePart = e.contactName?.let { " ($it)" } ?: ""
+                        Text(
+                            text = "[$t] ${e.eventType.name}: ${e.phoneNumber}$namePart — ${e.durationSeconds}s",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.smsTab(sms: List<FullTelecomRecord>) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "SMS (${sms.size})", fontWeight = FontWeight.Bold)
+                Text(text = "Who and when only. Message text is never collected.", style = MaterialTheme.typography.bodySmall)
+                Spacer(modifier = Modifier.height(8.dp))
+                if (sms.isEmpty()) {
+                    Text(
+                        text = "Nothing yet. Ask your child to switch on \"Calls & SMS\" on their phone.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    sms.forEach { e ->
+                        val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(e.timestampUtcMs))
+                        val namePart = e.contactName?.let { " ($it)" } ?: ""
+                        Text(
+                            text = "[$t] ${e.eventType.name}: ${e.phoneNumber}$namePart",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.photosTab(
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    snaps: List<com.parentguard.core.protocol.CameraCheckInSnapshot>,
+    galleryPhotos: List<com.parentguard.core.protocol.CameraPhotoEntry>,
+    onSaved: (String) -> Unit
+) {
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Photos your child approved (${snaps.size})", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                if (snaps.isEmpty()) {
+                    Text(
+                        text = "No photos yet. Use \"Ask for front photo\" or \"Ask for back photo\" above.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    snaps.forEach { snap ->
+                        val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(snap.capturedAtUtcMs))
+                        val bmp = remember(snap.captureId) {
+                            runCatching {
+                                val bytes = Base64.getDecoder().decode(snap.jpegBase64)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            }.getOrNull()
+                        }
+                        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${snap.lensFacing.name} · $timeStr",
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        val savedPath = withContext(Dispatchers.IO) {
+                                            AdminMediaDownloadHelper.savePhotoBase64ToDownloads(
+                                                context, "ParentGuard_${snap.lensFacing.name}_${snap.captureId}.jpg", snap.jpegBase64
+                                            )
+                                        }
+                                        onSaved(savedPath)
+                                        Toast.makeText(context, "Saved to $savedPath", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) { Text("Download") }
+                            }
+                            if (bmp != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = snap.lensFacing.name,
+                                    modifier = Modifier.fillMaxWidth().height(220.dp),
+                                    contentScale = ContentScale.Fit
+                                )
                             }
                         }
                     }
+                }
+            }
+        }
+    }
 
-                    1 -> {
-                        // TAB 1: CAMERA SNAPSHOTS & GALLERY MEDIA WITH INDIVIDUAL DOWNLOAD BUTTONS
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Remote Front / Rear Camera Captures (${snaps.size})",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    if (snaps.isEmpty()) {
-                                        Text(
-                                            text = "No remote camera snapshots yet. Tap 'Front Cam' or 'Rear Cam' at the top.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        snaps.forEach { snap ->
-                                            val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(snap.capturedAtUtcMs))
-                                            val bmp = remember(snap.captureId) {
-                                                runCatching {
-                                                    val bytes = Base64.getDecoder().decode(snap.jpegBase64)
-                                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                                }.getOrNull()
-                                            }
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 8.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = "📷 ${snap.lensFacing.name} Lens • $timeStr",
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        style = MaterialTheme.typography.bodySmall
-                                                    )
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            scope.launch {
-                                                                val savedPath = withContext(Dispatchers.IO) {
-                                                                    AdminMediaDownloadHelper.savePhotoBase64ToDownloads(
-                                                                        context,
-                                                                        "ParentGuard_${snap.lensFacing.name}_${snap.captureId}.jpg",
-                                                                        snap.jpegBase64
-                                                                    )
-                                                                }
-                                                                downloadStatusNote = savedPath
-                                                                Toast.makeText(context, "Saved to $savedPath", Toast.LENGTH_SHORT).show()
-                                                            }
-                                                        }
-                                                    ) {
-                                                        Text("⬇ Download JPG")
-                                                    }
-                                                }
-                                                if (bmp != null) {
-                                                    Spacer(modifier = Modifier.height(4.dp))
-                                                    Image(
-                                                        bitmap = bmp,
-                                                        contentDescription = snap.lensFacing.name,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .height(220.dp),
-                                                        contentScale = ContentScale.Fit
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+    item {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "Recent photo library pictures (${galleryPhotos.size})", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                if (galleryPhotos.isEmpty()) {
+                    Text(text = "No photos synced yet.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    galleryPhotos.forEachIndexed { idx, photo ->
+                        val bmp = remember(photo.fileName, photo.dateTakenUtcMs) {
+                            runCatching {
+                                val b64 = photo.thumbnailJpegBase64 ?: return@runCatching null
+                                val bytes = Base64.getDecoder().decode(b64)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            }.getOrNull()
                         }
-
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(text = "#${idx + 1} ${photo.fileName}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "Last 5 Camera Pictures from Target Storage (${galleryPhotos.size})",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    if (galleryPhotos.isEmpty()) {
-                                        Text(
-                                            text = "No storage photos synced yet.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        galleryPhotos.forEachIndexed { idx, photo ->
-                                            val bmp = remember(photo.fileName, photo.dateTakenUtcMs) {
-                                                runCatching {
-                                                    val b64 = photo.thumbnailJpegBase64 ?: return@runCatching null
-                                                    val bytes = Base64.getDecoder().decode(b64)
-                                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                                }.getOrNull()
-                                            }
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 8.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = "#${idx + 1} ${photo.fileName}",
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            style = MaterialTheme.typography.bodySmall
-                                                        )
-                                                        Text(
-                                                            text = "${photo.relativePath} • ${photo.sizeBytes / 1024} KB (${photo.widthPx}x${photo.heightPx})",
-                                                            style = MaterialTheme.typography.bodySmall
-                                                        )
-                                                    }
-                                                    val photoThumbB64 = photo.thumbnailJpegBase64
-                                                    if (!photoThumbB64.isNullOrEmpty()) {
-                                                        OutlinedButton(
-                                                            onClick = {
-                                                                scope.launch {
-                                                                    val savedPath = withContext(Dispatchers.IO) {
-                                                                        AdminMediaDownloadHelper.savePhotoBase64ToDownloads(
-                                                                            context,
-                                                                            "ParentGuard_${photo.fileName}",
-                                                                            photoThumbB64
-                                                                        )
-                                                                    }
-                                                                    downloadStatusNote = savedPath
-                                                                    Toast.makeText(context, "Saved to $savedPath", Toast.LENGTH_SHORT).show()
-                                                                }
-                                                            }
-                                                        ) {
-                                                            Text("⬇ Download")
-                                                        }
-                                                    }
-                                                }
-                                                if (bmp != null) {
-                                                    Spacer(modifier = Modifier.height(6.dp))
-                                                    Image(
-                                                        bitmap = bmp,
-                                                        contentDescription = photo.fileName,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .height(180.dp),
-                                                        contentScale = ContentScale.Fit
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    2 -> {
-                        // TAB 2: REAL-TIME LOCATION & GEOFENCE
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Geofence & Live GPS Location",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    val latestLoc = locations.firstOrNull()
-                                    if (latestLoc == null) {
-                                        Text(
-                                            text = "No GPS fix synced yet. Ensure Location permission is granted on Agent phone.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        val t = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(latestLoc.timestampUtcMs))
-                                        Text(
-                                            text = "📍 Current Street Address ($t):\n${latestLoc.streetAddress}\n\n" +
-                                                "Coordinates: ${latestLoc.latitude}, ${latestLoc.longitude} (Accuracy: ±${latestLoc.accuracyMeters.toInt()}m)\n" +
-                                                "Geofence Status: ${latestLoc.geofenceStatus}",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Button(
-                                            onClick = {
-                                                sendParentCommand(
-                                                    action = "SET_GEOFENCE",
-                                                    label = "Set 500m Home Geofence",
-                                                    geofenceLat = latestLoc.latitude,
-                                                    geofenceLng = latestLoc.longitude,
-                                                    geofenceRadius = 500f
-                                                )
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text("Set Current Location as 500m Safe Geofence")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Location History Log (${locations.size} points)",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    locations.forEach { loc ->
-                                        val t = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(loc.timestampUtcMs))
-                                        Text(
-                                            text = "• [$t] ${loc.streetAddress}\n   (${loc.latitude}, ${loc.longitude}) • ${loc.geofenceStatus}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.padding(vertical = 4.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    3 -> {
-                        // TAB 3: SOCIAL MEDIA (WHATSAPP, IG, FB, SNAPCHAT, LINE) & BROWSER
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Social Media Chats, Calls & Browser Activity (${socialLogs.size})",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Monitors WhatsApp, Instagram, Facebook, Messenger, Snapchat, LINE, Telegram & Browser notifications:",
+                                        text = "${photo.relativePath} • ${photo.sizeBytes / 1024} KB (${photo.widthPx}x${photo.heightPx})",
                                         style = MaterialTheme.typography.bodySmall
                                     )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    if (socialLogs.isEmpty()) {
-                                        Text(
-                                            text = "No social media notifications captured yet. Enable '2. Social & Notifs' on the Agent phone.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        socialLogs.forEach { w ->
-                                            val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(w.timestampUtcMs))
-                                            val groupTag = if (w.isGroupConversation) " [Group]" else ""
-                                            Text(
-                                                text = "💬 [$t] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                modifier = Modifier.padding(vertical = 4.dp)
-                                            )
+                                }
+                                val photoThumbB64 = photo.thumbnailJpegBase64
+                                if (!photoThumbB64.isNullOrEmpty()) {
+                                    OutlinedButton(onClick = {
+                                        scope.launch {
+                                            val savedPath = withContext(Dispatchers.IO) {
+                                                AdminMediaDownloadHelper.savePhotoBase64ToDownloads(context, "ParentGuard_${photo.fileName}", photoThumbB64)
+                                            }
+                                            onSaved(savedPath)
+                                            Toast.makeText(context, "Saved to $savedPath", Toast.LENGTH_SHORT).show()
                                         }
-                                    }
+                                    }) { Text("Download") }
                                 }
                             }
-                        }
-                    }
-
-                    4 -> {
-                        // TAB 4: CALL LOGS (WITH CALL AUDIO FILES) & SMS (INCLUDING DELETED SMS)
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "SMS Messages — Sent, Received & Deleted (${smsList.size})",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    if (smsList.isEmpty()) {
-                                        Text(
-                                            text = "No SMS messages synced yet.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        smsList.forEach { e ->
-                                            val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(e.timestampUtcMs))
-                                            val namePart = e.contactName?.let { " ($it)" } ?: ""
-                                            val deletedBadge = if (e.isDeletedFromHandset) " ⚠️ [DELETED ON HANDSET - RECOVERED]" else ""
-                                            Text(
-                                                text = "✉️ [$t] ${e.eventType.name}$deletedBadge\n   Number: ${e.phoneNumber}$namePart\n   Text: \"${e.smsBodyText ?: ""}\"",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                modifier = Modifier.padding(vertical = 4.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "Call Logs & Matched Call Recordings (${callList.size})",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    if (callList.isEmpty()) {
-                                        Text(
-                                            text = "No Call History synced yet.",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    } else {
-                                        callList.forEach { e ->
-                                            val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(e.timestampUtcMs))
-                                            val namePart = e.contactName?.let { " ($it)" } ?: ""
-                                            val recPart = e.callRecordingFileName?.let { "\n   🎙️ Recording File: $it" } ?: ""
-                                            Text(
-                                                text = "📞 [$t] ${e.eventType.name}: ${e.phoneNumber}$namePart • Duration: ${e.durationSeconds}s$recPart",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                modifier = Modifier.padding(vertical = 4.dp)
-                                            )
-                                        }
-                                    }
-                                }
+                            if (bmp != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = photo.fileName,
+                                    modifier = Modifier.fillMaxWidth().height(180.dp),
+                                    contentScale = ContentScale.Fit
+                                )
                             }
                         }
                     }
