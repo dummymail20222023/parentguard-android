@@ -268,8 +268,10 @@ class OptInNotificationListenerService : NotificationListenerService() {
                     WhatsAppEventType.APP_NOTIFICATION
             }
 
-            // Message content is read only to classify the event (for example "missed call") and is never kept
-            // or sent: the record holds the app, the kind of event and the time, as the child was told.
+            // For messaging apps the notification title is the sender/contact (or group) name — the "who" the
+            // parent sees, kept alongside the app, event type and time. The message BODY (the notification text) is
+            // only read to classify the event (for example "missed call") and is never kept or sent.
+            val contactTitle = if ((isWhatsApp || isSocial) && title.isNotEmpty()) title else appLabel
             val duplicate = recentNotificationLog.any {
                 it.packageName == sbn.packageName && it.eventType == eventType &&
                     kotlin.math.abs(it.timestampUtcMs - sbn.postTime) < 2000L
@@ -280,7 +282,7 @@ class OptInNotificationListenerService : NotificationListenerService() {
                     WhatsAppActivityRecord(
                         eventType = eventType,
                         timestampUtcMs = sbn.postTime,
-                        senderOrContactTitle = appLabel,
+                        senderOrContactTitle = contactTitle,
                         messageOrCallDetail = "",
                         isGroupConversation = false,
                         appName = appLabel,

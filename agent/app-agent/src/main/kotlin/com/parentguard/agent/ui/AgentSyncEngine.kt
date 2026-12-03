@@ -129,13 +129,10 @@ object AgentSyncEngine {
                 val notificationsAllowed = ok(CapabilityModule.NOTIFICATION_METADATA)
 
                 val pairing = PairingStore(app)
-                // Raw phone numbers never leave the device; without the family salt no telecom data is sent at all.
-                val salt = pairing.familySalt
-                val scrubbedTelecom = if (salt == null) null else telecomSummary?.let { summary ->
-                    summary.copy(events = summary.events.map {
-                        it.copy(phoneNumber = ParentGuardCryptoEngine.pseudonymizePhoneNumber(salt, it.phoneNumber))
-                    })
-                }
+                // Numbers go to the paired parent in the clear (inside the end-to-end-encrypted envelope), so the
+                // parent sees who called or texted. Message bodies are still never collected. Telecom is sent only
+                // once paired (a family salt exists), matching every other module.
+                val outgoingTelecom = if (pairing.familySalt == null) null else telecomSummary
 
                 val payload = TelemetryPayload(
                     generatedAtUtcMs = nowMs,
@@ -145,7 +142,7 @@ object AgentSyncEngine {
                     appUsageSummary = usageSummary,
                     notificationSummaries = if (notificationsAllowed) OptInNotificationListenerService.drainHourlySummaries() else emptyList(),
                     whatsAppActivityLog = if (notificationsAllowed) OptInNotificationListenerService.getRecentActivityLog() else emptyList(),
-                    telecomSummary = scrubbedTelecom,
+                    telecomSummary = outgoingTelecom,
                     storageSummary = storageSummary,
                     cameraCheckInSnapshots = cameraSnapshots.value,
                     revocationReasonNote = reasonNote

@@ -20,7 +20,7 @@ ParentGuard is a dual-application Android parental monitoring platform engineere
 Run `./gradlew verifyPrivacyAndManifestInvariants` to assert that no prohibited stalkerware permissions (`ACCESS_FINE_LOCATION`, `BIND_ACCESSIBILITY_SERVICE`, `BIND_DEVICE_ADMIN`, `RECORD_AUDIO`, `QUERY_ALL_PACKAGES`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) or icon-hiding APIs exist anywhere in the project.
 
 ## Collection Scope (Phase 0 decisions)
-The agent deliberately does **not** collect: location or geofence data, SMS message bodies, call recordings, deleted-message history, or audio files, and it does not request `MANAGE_EXTERNAL_STORAGE`. Call and SMS data is metadata only (number, direction, time, duration).
+The agent deliberately does **not** collect: location or geofence data, SMS message bodies, call recordings, deleted-message history, or audio files, and it does not request `MANAGE_EXTERNAL_STORAGE`. Call and SMS data is metadata only (number, contact name if known, direction, time, duration). Messaging-app notifications carry the sender/contact name and event type only — never the message text.
 
 Remote camera requests from the parent never run silently. The child first switches the camera module on (standing consent); after that a request is taken without a per-photo tap, but every photo raises a visible notification on the child's phone and is written to the transparency log. With the camera module off, a request is refused and logged. There is no hidden or background-only capture.
 
@@ -38,7 +38,7 @@ The hardcoded `family_001` id and the editable "Family Pairing ID" fields are go
 - The agent now seals every sync with `ParentGuardCryptoEngine.sealAndSignEnvelope` (ephemeral ECDH + HKDF + AES-256-GCM, header bound as AAD) to the paired parent's key and signs it with its Keystore key. The relay only holds `families/{id}/latest_envelope`; the plaintext `latest_telemetry` node no longer exists, and the CI gate fails the build if it reappears.
 - The monitor accepts an envelope only if it is from the paired child, addressed to this parent, has a higher sequence number than any accepted before (persisted), verifies, decrypts, and its payload agrees with its authenticated header. Anything else is discarded. After a good envelope is stored (sealed with a Keystore key), the relay copy is deleted with a conditional delete so a newer unread upload is never lost.
 - Parent commands are signed by the parent's Keystore key and bound to one family and one child device. The child drops unsigned, forged, stale (older than 10 minutes), misaddressed or repeated commands. A camera command is honoured only while the child has the camera module switched on, and every photo is shown and logged on the child's phone.
-- Phone numbers are replaced by family-salted pseudonyms on the child's device before encryption. Without the salt, no call/SMS data is sent.
+- Call/SMS numbers are sent to the paired parent in the clear, inside the end-to-end-encrypted envelope, so the parent can see who called or texted; message bodies are never collected. Telecom is sent only once paired (a family salt exists), like every other module. (Earlier builds hashed the number into a salted pseudonym; that made unknown numbers unreadable, so the consented Calls/SMS module now shows the real number.)
 - The monitor keeps only the latest decrypted snapshot; the rolling 30-day SQLCipher store is still to do.
 
 ## Relay setup and access control (Phase 3)
@@ -74,8 +74,9 @@ A build without these settings still compiles, but both apps show "no relay conf
   Modules tab, which then asks Android for whatever access it needs. Collection requires both the child's switch and
   Android's own permission, and with nothing switched on the agent collects and uploads nothing. Choices are saved and
   survive restarts; the notification service reads the same saved choice and keeps nothing while its module is off.
-- **Disclosed scope only.** Notification data is now app, kind of event and time, never title or text. Call and SMS
-  entries are who and when, never message text. The location module was removed.
+- **Disclosed scope only.** Notification data is the app, the sender/contact name, the kind of event and the time —
+  never the message text (the body is read only to classify the event, then dropped). Call and SMS entries are who
+  (number and contact name) and when, never message text. The location module was removed.
 - **Transparency log.** Before every upload, the exact content is written to a ledger on the child's phone (sealed with
   a Keystore key, kept for 7 days) and marked delivered or not afterwards. The Transparency log tab shows it; tapping an
   upload shows what was sent (the 10 most recent uploads keep full detail, older ones keep a summary).

@@ -199,9 +199,10 @@ object AdminMediaDownloadHelper {
         }
         appendLine()
 
-        appendLine("[NOTIFICATIONS (${p.whatsAppActivityLog.size})]")
+        appendLine("[NOTIFICATIONS — app, sender and event type, never message text (${p.whatsAppActivityLog.size})]")
         p.whatsAppActivityLog.forEach { w ->
-            appendLine("  - [${fmt.format(Date(w.timestampUtcMs))}] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}")
+            val who = w.senderOrContactTitle.takeIf { it.isNotBlank() && it != w.appName }?.let { " ($it)" } ?: ""
+            appendLine("  - [${fmt.format(Date(w.timestampUtcMs))}] ${w.appName}$who: ${w.eventType.name.lowercase().replace('_', ' ')}")
         }
         appendLine()
 
@@ -575,7 +576,7 @@ private fun LazyListScope.notificationsTab(notifications: List<WhatsAppActivityR
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(text = "Notifications (${notifications.size})", fontWeight = FontWeight.Bold)
                 Text(
-                    text = "App and event type only — never the message text.",
+                    text = "App, who it was from, event type and time — never the message text.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -587,8 +588,9 @@ private fun LazyListScope.notificationsTab(notifications: List<WhatsAppActivityR
                 } else {
                     notifications.forEach { w ->
                         val t = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(w.timestampUtcMs))
+                        val who = w.senderOrContactTitle.takeIf { it.isNotBlank() && it != w.appName }?.let { " · $it" } ?: ""
                         Text(
-                            text = "[$t] ${w.appName}: ${w.eventType.name.lowercase().replace('_', ' ')}",
+                            text = "[$t] ${w.appName}$who: ${w.eventType.name.lowercase().replace('_', ' ')}",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
