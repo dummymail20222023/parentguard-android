@@ -302,7 +302,7 @@ fun ParentMonitorDashboardScreen(
                 }
             }
             statusBanner = if (res.isSuccess) {
-                "Request sent. Your child will be asked to approve it."
+                "Request sent. Your child will see a notification, and it appears in their log."
             } else {
                 "Could not send: ${res.exceptionOrNull()?.message}"
             }
@@ -378,7 +378,7 @@ fun ParentMonitorDashboardScreen(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Your child approves every photo request, and can see everything shared in their own log.",
+                    text = "Your child turns the camera on themselves, sees a notification for every photo, and can see everything shared in their own log.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
@@ -665,7 +665,7 @@ private fun LazyListScope.photosTab(
     item {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text(text = "Photos your child approved (${snaps.size})", fontWeight = FontWeight.Bold)
+                Text(text = "Camera photos (${snaps.size})", fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(6.dp))
                 if (snaps.isEmpty()) {
                     Text(

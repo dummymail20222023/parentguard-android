@@ -49,6 +49,13 @@ object AgentSyncEngine {
     val status = MutableStateFlow("Ready. Updates are shared every 5 minutes while something is switched on.")
     val latestPayload = MutableStateFlow<TelemetryPayload?>(null)
     val cameraSnapshots = MutableStateFlow<List<CameraCheckInSnapshot>>(emptyList())
+
+    /**
+     * A photo the parent asked for that still needs to be taken, because Android would not let the app use the
+     * camera in the background at the time the request arrived. It is taken automatically the next time the app
+     * is open. This is NOT an approval gate: the child has already switched the camera module on, and every photo
+     * shows a notification and is written to the transparency log.
+     */
     val pendingCamera = MutableStateFlow<CameraLensFacing?>(null)
     val ledgerVersion = MutableStateFlow(0)
 
@@ -59,7 +66,7 @@ object AgentSyncEngine {
     private var ledgerInstance: TransparencyAuditLedger? = null
 
     private const val REQUEST_CHANNEL = "pg_parent_requests"
-    private const val REQUEST_NOTIFICATION_ID = 4102
+    private const val REQUEST_NOTIFICATION_ID = 4103
 
     /** One ledger per process, so the service and the screen never overwrite each other's entries. */
     @Synchronized
@@ -223,28 +230,64 @@ object AgentSyncEngine {
         pairing.lastHandledCommandId = command.commandId
 
         when (command.action) {
-            "CAPTURE_FRONT" -> requestCamera(app, CameraLensFacing.FRONT)
-            "CAPTURE_BACK" -> requestCamera(app, CameraLensFacing.BACK)
+            "CAPTURE_FRONT" -> captureForParent(app, CameraLensFacing.FRONT)
+            "CAPTURE_BACK" -> captureForParent(app, CameraLensFacing.BACK)
             "SET_GEOFENCE" -> Unit // location is no longer supported
             else -> syncOnce(app, "Parent asked for an update")
         }
         return PollResult.NOTHING
     }
 
-    private fun requestCamera(context: Context, lens: CameraLensFacing) {
+    /**
+     * The parent asked for a photo. The child has already switched the camera module on, so the photo is taken
+     * right away and shared — no per-photo tap. Either way the child sees a notification and a transparency-log
+     * entry. If Android will not let the app reach the camera in the background just now, the photo is left pending
+     * and taken automatically the next time the app is open ([fulfillPendingCapture]). Nothing is taken while the
+     * camera module is switched off.
+     */
+    private suspend fun captureForParent(context: Context, lens: CameraLensFacing) {
         val side = if (lens == CameraLensFacing.FRONT) "front" else "back"
-        val machine = consent(context)
-        if (allowed(context, machine, CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)) {
-            logEvent(context, "Parent asked for a $side camera photo; waiting for your answer")
-            pendingCamera.value = lens
-            postCameraRequestNotification(context, side)
+        if (!allowed(context, consent(context), CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)) {
+            pendingCamera.value = null
+            logEvent(context, "Parent asked for a $side camera photo; not taken because your camera sharing is switched off")
+            postCameraNotification(context, "Parent asked for a $side photo", "Not taken — your camera sharing is switched off.")
+            return
+        }
+        val before = cameraSnapshots.value.firstOrNull()?.captureId
+        syncOnce(context, "Parent requested a $side photo", lens)
+        val after = cameraSnapshots.value.firstOrNull()?.captureId
+        if (after != null && after != before) {
+            pendingCamera.value = null
+            logEvent(context, "Parent requested a $side camera photo; it was taken and shared")
+            postCameraNotification(context, "A $side photo was shared with your parent", "Your parent requested it. Tap to see your log.")
         } else {
-            logEvent(context, "Parent asked for a $side camera photo; declined automatically because the camera is switched off")
+            // Background camera access was refused; finish it when the app is next open.
+            pendingCamera.value = lens
+            logEvent(context, "Parent requested a $side camera photo; it will be taken when you next open the app")
+            postCameraNotification(context, "Your parent asked for a $side photo", "Tap to open ParentGuard and it will be taken.")
         }
     }
 
-    /** The question needs the child's answer on screen, so the notification just opens the app. */
-    private fun postCameraRequestNotification(context: Context, side: String) {
+    /** Takes a photo the parent asked for that could not be taken in the background. Called when the app is open. */
+    suspend fun fulfillPendingCapture(context: Context) {
+        val lens = pendingCamera.value ?: return
+        val side = if (lens == CameraLensFacing.FRONT) "front" else "back"
+        if (!allowed(context, consent(context), CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)) {
+            pendingCamera.value = null
+            return
+        }
+        val before = cameraSnapshots.value.firstOrNull()?.captureId
+        syncOnce(context, "Parent requested a $side photo", lens)
+        val after = cameraSnapshots.value.firstOrNull()?.captureId
+        if (after != null && after != before) {
+            pendingCamera.value = null
+            logEvent(context, "Parent requested a $side camera photo; it was taken and shared")
+            postCameraNotification(context, "A $side photo was shared with your parent", "Your parent requested it. Tap to see your log.")
+        }
+    }
+
+    /** A plain, visible notification so the child always knows a photo was requested or taken. Just opens the app. */
+    private fun postCameraNotification(context: Context, title: String, text: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(REQUEST_CHANNEL, "Requests from your parent", NotificationManager.IMPORTANCE_HIGH)
@@ -258,21 +301,11 @@ object AgentSyncEngine {
             REQUEST_NOTIFICATION_ID,
             NotificationCompat.Builder(context, REQUEST_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("Your parent asked for a $side camera photo")
-                .setContentText("Tap to allow or decline. Nothing is taken unless you allow it.")
+                .setContentTitle(title)
+                .setContentText(text)
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .build()
         )
-    }
-
-    /** The child answered the question (allow or decline) on screen. */
-    fun answerCameraRequest(context: Context, allow: Boolean): CameraLensFacing? {
-        val lens = pendingCamera.value ?: return null
-        pendingCamera.value = null
-        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(REQUEST_NOTIFICATION_ID)
-        val side = lens.name.lowercase()
-        logEvent(context, if (allow) "You allowed one $side camera photo" else "You declined a $side camera photo request")
-        return if (allow) lens else null
     }
 }

@@ -22,7 +22,7 @@ Run `./gradlew verifyPrivacyAndManifestInvariants` to assert that no prohibited 
 ## Collection Scope (Phase 0 decisions)
 The agent deliberately does **not** collect: location or geofence data, SMS message bodies, call recordings, deleted-message history, or audio files, and it does not request `MANAGE_EXTERNAL_STORAGE`. Call and SMS data is metadata only (number, direction, time, duration).
 
-Remote camera requests from the parent never run silently: the child sees a prompt on the agent for every request and must tap **Allow once**; declining discards it.
+Remote camera requests from the parent never run silently. The child first switches the camera module on (standing consent); after that a request is taken without a per-photo tap, but every photo raises a visible notification on the child's phone and is written to the transparency log. With the camera module off, a request is refused and logged. There is no hidden or background-only capture.
 
 `verifyPrivacyAndManifestInvariants` enforces this by failing the build if a forbidden permission appears in any manifest or if removed APIs (location, SMS body, `MediaStore.Audio`, icon hiding) reappear in main source sets.
 
@@ -37,7 +37,7 @@ The hardcoded `family_001` id and the editable "Family Pairing ID" fields are go
 ## Encrypted telemetry (Phase 2)
 - The agent now seals every sync with `ParentGuardCryptoEngine.sealAndSignEnvelope` (ephemeral ECDH + HKDF + AES-256-GCM, header bound as AAD) to the paired parent's key and signs it with its Keystore key. The relay only holds `families/{id}/latest_envelope`; the plaintext `latest_telemetry` node no longer exists, and the CI gate fails the build if it reappears.
 - The monitor accepts an envelope only if it is from the paired child, addressed to this parent, has a higher sequence number than any accepted before (persisted), verifies, decrypts, and its payload agrees with its authenticated header. Anything else is discarded. After a good envelope is stored (sealed with a Keystore key), the relay copy is deleted with a conditional delete so a newer unread upload is never lost.
-- Parent commands are signed by the parent's Keystore key and bound to one family and one child device. The child drops unsigned, forged, stale (older than 10 minutes), misaddressed or repeated commands. Camera commands still require the child's approval.
+- Parent commands are signed by the parent's Keystore key and bound to one family and one child device. The child drops unsigned, forged, stale (older than 10 minutes), misaddressed or repeated commands. A camera command is honoured only while the child has the camera module switched on, and every photo is shown and logged on the child's phone.
 - Phone numbers are replaced by family-salted pseudonyms on the child's device before encryption. Without the salt, no call/SMS data is sent.
 - The monitor keeps only the latest decrypted snapshot; the rolling 30-day SQLCipher store is still to do.
 
@@ -79,8 +79,9 @@ A build without these settings still compiles, but both apps show "no relay conf
 - **Transparency log.** Before every upload, the exact content is written to a ledger on the child's phone (sealed with
   a Keystore key, kept for 7 days) and marked delivered or not afterwards. The Transparency log tab shows it; tapping an
   upload shows what was sent (the 10 most recent uploads keep full detail, older ones keep a summary).
-- **Camera.** A parent's camera request is only ever a question to the child. Asking, allowing, declining and an
-  automatic decline (camera switched off) are all written to the log.
+- **Camera.** The child opts in to the camera module once; after that a parent's request is taken without a per-photo
+  tap, but every photo raises a visible notification and a log entry. A request with the module off is refused and
+  logged. Nothing is ever captured silently or background-only without the child being shown.
 - **Still true:** Android requires the notification listener service to be exported, protected by the system's bind
   permission; the child still has to turn on notification access and usage access in Android settings.
 
@@ -133,9 +134,11 @@ an integration test of the relay rules (the Firebase emulator could do this).
   module is switched on).
 - **One engine.** Collection, the transparency log, encryption and upload now live in `AgentSyncEngine`, used by both
   the service and the screen, so they cannot disagree and there is one ledger instance.
-- **Camera stays a question.** A parent's photo request becomes a notification ("tap to allow or decline") and a
-  dialog in the app. Android only allows camera use while the app is on screen, so the photo is taken after the child
-  taps Allow, never in the background.
+- **Camera: one opt-in, then no per-photo tap, but always shown.** Once the child has switched the camera module on,
+  a parent's request is taken straight away and shared, with a visible notification and a transparency-log entry each
+  time — no allow/decline dialog. Android only allows camera use while the app is on screen, so if a request arrives
+  while the app is in the background it is held and taken automatically the next time the app is open. A request with
+  the module off is refused and logged. There is no silent or background-only capture.
 
 Known limits: some phone makers stop background apps aggressively (the child may need to exempt the app from battery
 optimisation; the app does not ask for that permission), Doze can delay updates when the phone is idle, and polling

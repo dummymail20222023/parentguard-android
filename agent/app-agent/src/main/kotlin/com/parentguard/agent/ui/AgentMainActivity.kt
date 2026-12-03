@@ -27,9 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -187,31 +185,10 @@ fun AgentTransparencyDashboardScreen(
         if (module == CapabilityModule.NOTIFICATION_METADATA) OptInNotificationListenerService.clearCollected()
     }
 
-    pendingCameraRequest?.let { lens ->
-        AlertDialog(
-            onDismissRequest = { AgentSyncEngine.answerCameraRequest(context, allow = false) },
-            title = { Text("Camera request from your parent") },
-            text = {
-                Text(
-                    "Your parent is asking for one photo from the " +
-                        "${if (lens == CameraLensFacing.FRONT) "front" else "back"} camera. " +
-                        "Allow it? This will be recorded in your transparency log."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val approved = AgentSyncEngine.answerCameraRequest(context, allow = true)
-                    if (approved != null) {
-                        scope.launch {
-                            collectAndUploadToFirebase(approved, "You approved a ${approved.name.lowercase()} camera photo")
-                        }
-                    }
-                }) { Text("Allow once") }
-            },
-            dismissButton = {
-                TextButton(onClick = { AgentSyncEngine.answerCameraRequest(context, allow = false) }) { Text("Decline") }
-            }
-        )
+    // A photo the parent asked for that Android would not let us take in the background is taken now, while the
+    // app is open. The child switched the camera module on, so there is no per-photo prompt; it is shown and logged.
+    LaunchedEffect(pendingCameraRequest) {
+        if (pendingCameraRequest != null) AgentSyncEngine.fulfillPendingCapture(context)
     }
 
     Scaffold { padding ->
