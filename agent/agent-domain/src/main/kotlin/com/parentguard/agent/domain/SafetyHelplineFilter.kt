@@ -24,12 +24,11 @@ object SafetyHelplineFilter {
         val digitsOnly = rawPhoneNumber.filter { it.isDigit() }
         if (digitsOnly.isEmpty()) return false
         if (digitsOnly in PROTECTED_SHORTCODES_AND_NUMBERS) return true
-        // Also strip leading country code +1 / +91 / +44 if matching a helpline
-        val withoutUsPrefix = if (digitsOnly.length > 10 && digitsOnly.startsWith("1")) {
-            digitsOnly.substring(1)
-        } else {
-            digitsOnly
+        // Also match when a country code was dialled in front of a helpline (for example +1 988).
+        return COUNTRY_CODES.any { code ->
+            digitsOnly.startsWith(code) && digitsOnly.substring(code.length) in PROTECTED_SHORTCODES_AND_NUMBERS
         }
-        return withoutUsPrefix in PROTECTED_SHORTCODES_AND_NUMBERS
     }
+
+    private val COUNTRY_CODES = listOf("1", "44", "61", "91")
 }
