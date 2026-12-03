@@ -67,6 +67,27 @@
             </intent-filter>
         </service>
 
+        <!-- Keeps sharing going with the screen off, only while paired and while something is switched on.
+             It always shows the persistent "what is being shared" notification. -->
+        <service
+            android:name=".ui.AgentSyncService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Periodic sharing that the child switched on, with a visible notification" />
+        </service>
+
+        <!-- Restarts sharing after a reboot or app update, if the child had it on. -->
+        <receiver
+            android:name=".ui.AgentBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Pre-Authorized Front/Back Camera Foreground Service -->
         <service
             android:name="com.parentguard.agent.collectors.PreAuthorizedCameraService"

@@ -122,3 +122,21 @@ an integration test of the relay rules (the Firebase emulator could do this).
 - **Not done:** moving screen state into ViewModels. The pairing and dashboard screens still hold their logic in
   composables. I held off because the refactor is large, touches every screen, and cannot be checked without a
   compiler; it is better done once the build is green.
+
+## Background sync (Phase 7)
+
+- **Keeps working with the screen off.** `AgentSyncService` (a foreground service) shares an update every 5 minutes,
+  checks every 10 seconds for the parent's requests and for an unpair notice, and restarts after a reboot or app update.
+- **Only while it should.** It runs only when the phone is paired and at least one module is switched on and allowed
+  by Android, and it stops by itself otherwise. It always shows the persistent "what is being shared" notification,
+  so the child can see it (Android 13+ needs the notification permission, which the app asks for when the first
+  module is switched on).
+- **One engine.** Collection, the transparency log, encryption and upload now live in `AgentSyncEngine`, used by both
+  the service and the screen, so they cannot disagree and there is one ledger instance.
+- **Camera stays a question.** A parent's photo request becomes a notification ("tap to allow or decline") and a
+  dialog in the app. Android only allows camera use while the app is on screen, so the photo is taken after the child
+  taps Allow, never in the background.
+
+Known limits: some phone makers stop background apps aggressively (the child may need to exempt the app from battery
+optimisation; the app does not ask for that permission), Doze can delay updates when the phone is idle, and polling
+every 10 seconds uses more battery than push notifications would (Firebase Cloud Messaging is the natural next step).

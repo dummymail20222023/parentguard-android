@@ -57,13 +57,14 @@ class TransparencyNotificationManager(private val context: Context) {
         return title to body
     }
 
-    fun postOrUpdateBanner(
+    /** The persistent banner. The sync service shows it as its foreground notification. */
+    fun buildBanner(
         parentDeviceName: String,
         states: Map<CapabilityModule, ConsentGrantState>
-    ) {
+    ): android.app.Notification {
         ensureChannelCreated()
         val (title, body) = buildStatusSummaryText(parentDeviceName, states)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentTitle(title)
             .setContentText(body)
@@ -72,8 +73,13 @@ class TransparencyNotificationManager(private val context: Context) {
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
+    }
 
+    fun postOrUpdateBanner(
+        parentDeviceName: String,
+        states: Map<CapabilityModule, ConsentGrantState>
+    ) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, notification)
+        nm.notify(NOTIFICATION_ID, buildBanner(parentDeviceName, states))
     }
 }

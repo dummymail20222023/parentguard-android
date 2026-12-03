@@ -11,7 +11,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -74,7 +76,7 @@ class MonitorMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            ParentGuardMonitorTheme {
                 MonitorRoot()
             }
         }
@@ -242,7 +244,7 @@ fun ParentMonitorDashboardScreen(
     val authSecret = remember { monitorRelaySession(context) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var statusBanner by remember { mutableStateOf("Connecting to Firebase Realtime Database...") }
+    var statusBanner by remember { mutableStateOf("Connecting…") }
     var downloadStatusNote by remember { mutableStateOf("") }
     var latestPayload by remember { mutableStateOf<TelemetryPayload?>(MonitorVault.load(context)) }
 
@@ -255,12 +257,12 @@ fun ParentMonitorDashboardScreen(
             FirebaseRealtimeRelayClient.fetchEnvelope(firebaseDbUrl, authSecret, familyId)
         }
         if (res.isFailure) {
-            statusBanner = "Firebase Error: ${res.exceptionOrNull()?.message}"
+            statusBanner = "Could not reach the relay: ${res.exceptionOrNull()?.message}"
             return
         }
         val fetched = res.getOrNull()
         if (fetched == null) {
-            if (latestPayload == null) statusBanner = "Connected • Waiting for the child's next sync..."
+            if (latestPayload == null) statusBanner = "Connected. Waiting for your child's next update…"
             return
         }
 
@@ -288,13 +290,13 @@ fun ParentMonitorDashboardScreen(
                 FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
             }
             val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(payload.generatedAtUtcMs))
-            statusBanner = "● Live ($timeStr) • End-to-end encrypted • ${payload.revocationReasonNote ?: "Online"}"
+            statusBanner = "Updated $timeStr · private, end-to-end encrypted"
         } else {
             // Forged, replayed or corrupt: discard it so the child's real next upload is not blocked.
             withContext(Dispatchers.IO) {
                 FirebaseRealtimeRelayClient.clearEnvelope(firebaseDbUrl, authSecret, familyId, fetched.etag)
             }
-            statusBanner = "Ignored an envelope that failed verification (${opened.exceptionOrNull()?.message ?: "unknown"})"
+            statusBanner = "Ignored an update that could not be verified"
         }
     }
 
@@ -306,7 +308,7 @@ fun ParentMonitorDashboardScreen(
         geofenceRadius: Float? = null
     ) {
         scope.launch {
-            statusBanner = "Sending '$label' command to Agent..."
+            statusBanner = "Sending your request…"
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val cmd = RemoteParentCommand(
@@ -325,9 +327,9 @@ fun ParentMonitorDashboardScreen(
                 }
             }
             if (res.isSuccess) {
-                statusBanner = "Command '$label' sent! Waiting ~4–6s for Agent response..."
+                statusBanner = "Request sent. Your child will be asked to approve it."
             } else {
-                statusBanner = "Failed: ${res.exceptionOrNull()?.message}"
+                statusBanner = "Could not send: ${res.exceptionOrNull()?.message}"
             }
         }
     }
@@ -365,24 +367,34 @@ fun ParentMonitorDashboardScreen(
                 .padding(padding)
         ) {
             // Top Admin Header & Quick Remote Bar
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)
+                    )
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
+            ) {
                 Text(
-                    text = "ParentGuard • Admin Control Center",
+                    text = "Your family dashboard",
                     style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
                 Text(
                     text = statusBanner,
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
                 if (downloadStatusNote.isNotEmpty()) {
                     Text(
-                        text = "✅ Saved: $downloadStatusNote",
+                        text = "Saved: $downloadStatusNote",
                         style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Remote Action Row: Front Cam, Rear Cam, Sync Now, Full Day ZIP Download
                 Row(
@@ -393,33 +405,42 @@ fun ParentMonitorDashboardScreen(
                         onClick = { sendParentCommand("CAPTURE_FRONT", "Front Camera") },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Front Cam")
+                        Text("Ask for front photo")
                     }
                     Button(
                         onClick = { sendParentCommand("CAPTURE_BACK", "Rear Camera") },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Rear Cam")
+                        Text("Ask for back photo")
                     }
                     OutlinedButton(
                         onClick = { sendParentCommand("SYNC_ALL", "Instant Sync") },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Sync")
+                        Text("Refresh")
                     }
                 }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Your child approves every photo request, and can see everything shared in their own log.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
             }
 
-            // 5-Tab Navigation Bar
-            val tabTitles = listOf(
-                "Overview & Export",
-                "Media (${snaps.size + galleryPhotos.size})",
-                "Location (${locations.size})",
-                "Social (${socialLogs.size})",
-                "Calls & SMS (${allTelecom.size})"
+            // Location is no longer collected, so there is no Location tab.
+            val tabs = listOf(
+                0 to "Overview",
+                1 to "Photos (${snaps.size + galleryPhotos.size})",
+                3 to "Apps (${socialLogs.size})",
+                4 to "Calls & SMS (${allTelecom.size})"
             )
-            ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 12.dp) {
-                tabTitles.forEachIndexed { index, title ->
+            ScrollableTabRow(
+                selectedTabIndex = tabs.indexOfFirst { it.first == selectedTab }.coerceAtLeast(0),
+                edgePadding = 12.dp,
+                containerColor = androidx.compose.ui.graphics.Color.Transparent
+            ) {
+                tabs.forEach { (index, title) ->
                     Tab(
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
@@ -441,11 +462,11 @@ fun ParentMonitorDashboardScreen(
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp)) {
                                     Text(
-                                        text = "Total Activity & Media Export",
+                                        text = "Save a copy",
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = "Download the entire day's activity report (Calls, SMS, Social chats, Location history, App usage) bundled with all captured camera & gallery photos as a single ZIP file, or batch-download all photos:",
+                                        text = "Save the latest activity report (calls, SMS, app activity, app usage) and photos your child shared as one ZIP file on this phone.",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     Spacer(modifier = Modifier.height(8.dp))
@@ -466,7 +487,7 @@ fun ParentMonitorDashboardScreen(
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("⬇ Download Full Day Activity + All Media (.ZIP)")
+                                        Text("Save report and photos (.zip)")
                                     }
                                     Spacer(modifier = Modifier.height(6.dp))
                                     OutlinedButton(
@@ -561,7 +582,7 @@ fun ParentMonitorDashboardScreen(
                         item {
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(text = "Firebase Realtime Database Settings", fontWeight = FontWeight.Bold)
+                                    Text(text = "Connection and stored data", fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
                                         text = "Paired family: ${familyId.take(8)}…",

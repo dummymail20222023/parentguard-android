@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,8 @@ import com.parentguard.core.crypto.LocalVault
 import com.parentguard.core.network.RelaySession
 import com.parentguard.core.protocol.UnpairNotice
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -97,6 +100,11 @@ internal suspend fun agentUnpair(context: Context, store: PairingStore, notifyPe
     DeviceKeyManager(context).reset()
     // A new pairing gets a new relay identity, so nothing links this pairing to the next one.
     secret.forget()
+    AgentSyncEngine.latestPayload.value = null
+    AgentSyncEngine.cameraSnapshots.value = emptyList()
+    AgentSyncEngine.pendingCamera.value = null
+    AgentSyncEngine.lastSyncMs = 0L
+    context.stopService(android.content.Intent(context, AgentSyncService::class.java))
 }
 
 @Composable
@@ -105,6 +113,14 @@ fun AgentRoot(stateMachine: ConsentStateMachine) {
     val store = remember { PairingStore(context) }
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf(store.state) }
+
+    // The sync service can end a pairing in the background (for example when the parent unpairs).
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(2000L)
+            if (store.state != state) state = store.state
+        }
+    }
 
     if (state == PairingState.PAIRED) {
         AgentTransparencyDashboardScreen(
@@ -180,7 +196,7 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("ParentGuard • Pair with your parent", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Connect with your parent", style = MaterialTheme.typography.headlineSmall)
 
             if (sas == null) {
                 Text(
@@ -213,6 +229,8 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
                 Text(
                     text = sas.chunked(3).joinToString(" "),
                     fontSize = 44.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.fillMaxWidth()
                 )

@@ -192,12 +192,19 @@ fun MonitorPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> 
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("ParentGuard Monitor • Pair with your child's phone", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Connect with your child", style = MaterialTheme.typography.headlineSmall)
 
             when {
                 sas != null -> {
                     Text("Check that both phones show the same number.", style = MaterialTheme.typography.titleMedium)
-                    Text(sas.chunked(3).joinToString(" "), fontSize = 44.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        sas.chunked(3).joinToString(" "),
+                        fontSize = 44.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Text(
                         "Look at your child's screen. Only continue if the number is identical. If it is not, " +
                             "stop: the connection may be being tampered with.",

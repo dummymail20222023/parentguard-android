@@ -3,6 +3,7 @@ package com.parentguard.agent.ui
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +13,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,6 +56,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.parentguard.agent.collectors.AppUsageCollector
 import com.parentguard.agent.collectors.DeviceStatusCollector
 import com.parentguard.agent.collectors.OptInNotificationListenerService
@@ -90,7 +94,7 @@ class AgentMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            ParentGuardAgentTheme {
                 AgentRoot(consentStateMachine)
             }
         }
@@ -106,204 +110,38 @@ fun AgentTransparencyDashboardScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val firebaseDbUrl = remember { if (agentRelayReady()) agentRelayUrl(context) else "" }
     val pairingStore = remember { PairingStore(context) }
     val familyId = remember { pairingStore.familyId.orEmpty() }
-    val authSecret = remember { agentRelaySession(context) }
 
     val moduleStates by stateMachine.moduleStates.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var syncStatusText by remember { mutableStateOf("5-Min Auto-Sync Active • Ready.") }
+    var selectedTab by remember { mutableIntStateOf(1) }
 
-    val recentCameraSnapshots = remember { mutableStateListOf<CameraCheckInSnapshot>() }
-    var pendingCameraRequest by remember { mutableStateOf<CameraLensFacing?>(null) }
-    var latestCollectedPayload by remember { mutableStateOf<TelemetryPayload?>(null) }
-    var lastAutoSyncEpochMs by remember { mutableLongStateOf(0L) }
+    // The engine does the work (also while the screen is off, via the sync service); this screen only shows it.
+    val syncStatusText by AgentSyncEngine.status.collectAsState()
+    val recentCameraSnapshots by AgentSyncEngine.cameraSnapshots.collectAsState()
+    val pendingCameraRequest by AgentSyncEngine.pendingCamera.collectAsState()
+    val latestCollectedPayload by AgentSyncEngine.latestPayload.collectAsState()
+    val ledgerVersion by AgentSyncEngine.ledgerVersion.collectAsState()
+    val ledger = remember { AgentSyncEngine.ledger(context) }
 
-    val ledger = remember { TransparencyAuditLedger(SealedFileLedgerStorage(context)) }
-    var ledgerVersion by remember { mutableIntStateOf(0) }
-
-    // Collection needs both the child's in-app choice and Android's own permission.
-    fun allowed(module: CapabilityModule) =
-        stateMachine.isCollectionAllowed(module, hasOsAccess(context, module))
-
-    fun logEvent(headline: String) {
-        ledger.recordEvent(System.currentTimeMillis(), headline)
-        ledgerVersion++
-    }
-
-    // A parent's camera request is only ever shown to the child to approve; if the camera is switched off it is declined.
-    fun requestCamera(lens: CameraLensFacing) {
-        val side = if (lens == CameraLensFacing.FRONT) "front" else "back"
-        if (allowed(CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)) {
-            logEvent("Parent asked for a $side camera photo; waiting for your answer")
-            pendingCameraRequest = lens
-        } else {
-            logEvent("Parent asked for a $side camera photo; declined automatically because the camera is switched off")
-        }
-    }
+    fun logEvent(headline: String) = AgentSyncEngine.logEvent(context, headline)
 
     suspend fun collectAndUploadToFirebase(
         requestedCameraLens: CameraLensFacing? = null,
-        reasonNote: String = "5-Min Auto-Sync"
-    ) {
-        withContext(Dispatchers.IO) {
-            val nowMs = System.currentTimeMillis()
-            val startOfDayMs = nowMs - (24L * 60L * 60L * 1000L)
+        reasonNote: String = "Update"
+    ) = AgentSyncEngine.syncOnce(context, reasonNote, requestedCameraLens)
 
-            if (CapabilityModule.entries.none { allowed(it) }) {
-                syncStatusText = "Nothing is switched on, so nothing is collected or shared."
-                return@withContext
-            }
-
-            if (requestedCameraLens != null && allowed(CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)) {
-                val snap = PreAuthorizedCameraService.captureOffscreenJpeg(context, requestedCameraLens)
-                if (snap != null) {
-                    recentCameraSnapshots.add(0, snap)
-                    while (recentCameraSnapshots.size > 6) {
-                        recentCameraSnapshots.removeAt(recentCameraSnapshots.lastIndex)
-                    }
-                }
-            }
-
-            val deviceStatus = if (!allowed(CapabilityModule.DEVICE_STATUS_BATTERY)) null else runCatching {
-                DeviceStatusCollector(context).collectSnapshot(true)
-            }.getOrNull()
-
-            val usageSummary = if (!allowed(CapabilityModule.APP_USAGE_SUMMARIES)) null else runCatching {
-                AppUsageCollector(context).collectDailySummary(startOfDayMs, nowMs)
-            }.getOrNull()
-
-            val telecomCollector = OptInTelecomCollector(context)
-            val telecomSummary = if (!allowed(CapabilityModule.TELECOM_SMS_CALL_METADATA)) null else runCatching {
-                telecomCollector.collectFullDailyTelecom(startOfDayMs, nowMs)
-            }.getOrNull()
-
-            val storageSummary = if (!allowed(CapabilityModule.STORAGE_MEDIA_ACCESS)) null else runCatching {
-                telecomCollector.collectLastFiveCameraPictures(5)
-            }.getOrNull()
-
-            val notificationsAllowed = allowed(CapabilityModule.NOTIFICATION_METADATA)
-            val cameraAllowed = allowed(CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN)
-            if (!cameraAllowed) recentCameraSnapshots.clear()
-
-            // Edge privacy: raw phone numbers never leave the device, only family-salted pseudonyms.
-            // Without the salt we send no telecom data rather than risk leaking raw numbers.
-            val familySalt = pairingStore.familySalt
-            val scrubbedTelecom = if (familySalt == null) null else telecomSummary?.let { summary ->
-                summary.copy(events = summary.events.map {
-                    it.copy(phoneNumber = ParentGuardCryptoEngine.pseudonymizePhoneNumber(familySalt, it.phoneNumber))
-                })
-            }
-
-            val payload = TelemetryPayload(
-                generatedAtUtcMs = nowMs,
-                envelopeType = EnvelopeType.PERIODIC_TELEMETRY_SUMMARY,
-                moduleStates = stateMachine.moduleStates.value,
-                deviceStatus = deviceStatus,
-                appUsageSummary = usageSummary,
-                notificationSummaries = if (notificationsAllowed) OptInNotificationListenerService.drainHourlySummaries() else emptyList(),
-                whatsAppActivityLog = if (notificationsAllowed) OptInNotificationListenerService.getRecentActivityLog() else emptyList(),
-                telecomSummary = scrubbedTelecom,
-                storageSummary = storageSummary,
-                cameraCheckInSnapshots = recentCameraSnapshots.toList(),
-                revocationReasonNote = reasonNote
-            )
-
-            latestCollectedPayload = payload
-            lastAutoSyncEpochMs = nowMs
-
-            val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(nowMs))
-            if (FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl)) {
-                // End-to-end encrypt to the paired parent and sign with this device's Keystore key.
-                val res = runCatching {
-                    val peerEncKey = pairingStore.peerEncryptionPublicKey
-                        ?: throw IllegalStateException("No paired parent key")
-                    val peerDeviceId = pairingStore.peerDeviceId
-                        ?: throw IllegalStateException("No paired parent device")
-                    val envelope = ParentGuardCryptoEngine.sealAndSignEnvelope(
-                        payload = payload,
-                        aad = EnvelopePolicy.newHeader(
-                            childDeviceId = pairingStore.ownDeviceId,
-                            parentDeviceId = peerDeviceId,
-                            sequence = pairingStore.nextOutgoingSequence()
-                        ),
-                        parentPublicEncryptionKey = DeviceKeyManager.parseEcPublicKey(peerEncKey),
-                        childPrivateSigningKey = DeviceKeyManager(context).signingPrivateKey()
-                    )
-                    // Transparency first: the child's log gets exactly what is being sent before it leaves the phone.
-                    val envelopeId = envelope.aad.envelopeId
-                    ledger.recordUpload(envelopeId, nowMs, TransparencyAuditLedger.describe(payload), payload)
-                    ledgerVersion++
-                    val upload = FirebaseRealtimeRelayClient.uploadEnvelope(firebaseDbUrl, authSecret, familyId, envelope)
-                    ledger.markUploadResult(envelopeId, upload.isSuccess)
-                    ledgerVersion++
-                    upload.getOrThrow()
-                }
-                syncStatusText = if (res.isSuccess) {
-                    "Synced ($timeLabel) • $reasonNote (Next auto-sync in 5m)"
-                } else {
-                    "Firebase Error: ${res.exceptionOrNull()?.message}"
-                }
-            } else {
-                syncStatusText = "Collected locally ($timeLabel)."
-            }
-        }
-    }
-
-    // Automatic 5-Minute Background Sync + 4-Second Remote Command Listener
-    LaunchedEffect(firebaseDbUrl, familyId) {
+    // Keep the background service running while it should be, and notice if the parent ended the pairing
+    // while nothing was switched on (the service is not running then, so the screen checks instead).
+    LaunchedEffect(Unit) {
         ledger.purgeExpiredRecords(System.currentTimeMillis())
-        collectAndUploadToFirebase(null, "Initial Launch Auto-Sync")
         while (isActive) {
-            val now = System.currentTimeMillis()
-            // 1. Trigger automatic 5-minute sync cycle (300,000 ms)
-            if (now - lastAutoSyncEpochMs >= 5L * 60L * 1000L) {
-                collectAndUploadToFirebase(null, "Scheduled 5-Minute Auto-Sync")
+            AgentSyncService.ensureRunning(context)
+            if (!AgentSyncService.running && AgentSyncEngine.pollOnce(context) == PollResult.PEER_UNPAIRED) {
+                onPeerUnpaired()
+                return@LaunchedEffect
             }
-
-            // 2. Poll Firebase for instant Admin commands (Front/Back Camera, Sync, Geofence)
-            if (FirebaseRealtimeRelayClient.isConfigured(firebaseDbUrl) && familyId.isNotBlank()) {
-                // If the parent ended the pairing, clear local state and return to the pairing screen.
-                val notice = withContext(Dispatchers.IO) {
-                    FirebaseRealtimeRelayClient.fetchUnpairNotice(firebaseDbUrl, authSecret, familyId)
-                }.getOrNull()
-                if (notice != null && notice.fromDeviceId == pairingStore.peerDeviceId) {
-                    onPeerUnpaired()
-                    return@LaunchedEffect
-                }
-                val signedCmd = withContext(Dispatchers.IO) {
-                    FirebaseRealtimeRelayClient.fetchSignedCommand(firebaseDbUrl, authSecret, familyId)
-                }.getOrNull()
-                if (signedCmd != null) {
-                    // Whatever the outcome, consume it so a bad command is not re-processed every 4 seconds.
-                    withContext(Dispatchers.IO) {
-                        FirebaseRealtimeRelayClient.clearPendingCommand(firebaseDbUrl, authSecret, familyId)
-                    }
-                    val cmd = runCatching {
-                        val parentKey = pairingStore.peerSigningPublicKey
-                            ?: throw SecurityException("No paired parent key")
-                        ParentCommandSigner.verify(
-                            signed = signedCmd,
-                            parentSigningPublicKey = DeviceKeyManager.parseEcPublicKey(parentKey),
-                            expectedFamilyId = familyId,
-                            expectedChildDeviceId = pairingStore.ownDeviceId
-                        )
-                    }.getOrNull() // unsigned, forged, stale or misaddressed commands are silently dropped
-                    if (cmd != null && cmd.commandId.isNotEmpty() && cmd.commandId != pairingStore.lastHandledCommandId) {
-                        pairingStore.lastHandledCommandId = cmd.commandId
-                        when (cmd.action) {
-                            // Camera requests never run silently: the child must approve each one.
-                            "CAPTURE_FRONT" -> requestCamera(CameraLensFacing.FRONT)
-                            "CAPTURE_BACK" -> requestCamera(CameraLensFacing.BACK)
-                            // Location/geofence is no longer supported; ignore legacy commands.
-                            "SET_GEOFENCE" -> Unit
-                            else -> collectAndUploadToFirebase(null, "Parent requested sync")
-                        }
-                    }
-                }
-            }
-            delay(4000L)
+            delay(5000L)
         }
     }
 
@@ -312,7 +150,8 @@ fun AgentTransparencyDashboardScreen(
     ) { resultMap ->
         // Android's answer only says what the app is able to do. What is shared is still decided by the switches.
         val grantedCount = resultMap.values.count { it }
-        syncStatusText = "Android allowed $grantedCount/${resultMap.size} permissions."
+        AgentSyncEngine.status.value = "Android allowed $grantedCount/${resultMap.size} permissions."
+        AgentSyncService.ensureRunning(context)
         scope.launch {
             collectAndUploadToFirebase(null, "Permission change")
         }
@@ -322,15 +161,24 @@ fun AgentTransparencyDashboardScreen(
     fun switchModuleOn(module: CapabilityModule) {
         stateMachine.onChildGrantedModule(module, true)
         logEvent("You switched on: ${module.displayName}")
+        // The always-visible "what is being shared" notification needs this on Android 13+.
+        val notificationPermission =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
         if (!hasOsAccess(context, module)) {
             when (module) {
                 CapabilityModule.NOTIFICATION_METADATA ->
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 CapabilityModule.APP_USAGE_SUMMARIES ->
                     context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                else -> runtimePermissionsFor(module).takeIf { it.isNotEmpty() }?.let { runtimePermissionsLauncher.launch(it) }
+                else -> (runtimePermissionsFor(module) + notificationPermission).takeIf { it.isNotEmpty() }
+                    ?.let { runtimePermissionsLauncher.launch(it) }
             }
+        } else if (notificationPermission.isNotEmpty()) {
+            runtimePermissionsLauncher.launch(notificationPermission)
         }
+        AgentSyncService.ensureRunning(context)
     }
 
     fun switchModuleOff(module: CapabilityModule) {
@@ -341,10 +189,7 @@ fun AgentTransparencyDashboardScreen(
 
     pendingCameraRequest?.let { lens ->
         AlertDialog(
-            onDismissRequest = {
-                pendingCameraRequest = null
-                logEvent("You declined a ${lens.name.lowercase()} camera photo request")
-            },
+            onDismissRequest = { AgentSyncEngine.answerCameraRequest(context, allow = false) },
             title = { Text("Camera request from your parent") },
             text = {
                 Text(
@@ -355,18 +200,16 @@ fun AgentTransparencyDashboardScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    pendingCameraRequest = null
-                    logEvent("You allowed one ${lens.name.lowercase()} camera photo")
-                    scope.launch {
-                        collectAndUploadToFirebase(lens, "Child approved ${lens.name.lowercase()} camera photo")
+                    val approved = AgentSyncEngine.answerCameraRequest(context, allow = true)
+                    if (approved != null) {
+                        scope.launch {
+                            collectAndUploadToFirebase(approved, "You approved a ${approved.name.lowercase()} camera photo")
+                        }
                     }
                 }) { Text("Allow once") }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    pendingCameraRequest = null
-                    logEvent("You declined a ${lens.name.lowercase()} camera photo request")
-                }) { Text("Decline") }
+                TextButton(onClick = { AgentSyncEngine.answerCameraRequest(context, allow = false) }) { Text("Decline") }
             }
         )
     }
@@ -380,29 +223,29 @@ fun AgentTransparencyDashboardScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                Text(
-                    text = "ParentGuard • Agent (5m Auto-Sync)",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = syncStatusText,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-
-            // Nothing is shared until the child switches a module on (see "Modules" tab).
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text("You are in control", fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Nothing is collected or shared until you switch a module on in the Modules tab. " +
-                                "Switch any of them off again at any time. The Transparency log tab lists every upload.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(28.dp))
+                        .padding(20.dp)
+                ) {
+                    Text(
+                        text = "You're in control",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Nothing is shared unless you switch it on, and you can switch it off any time.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = syncStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
                 }
             }
 
@@ -415,58 +258,55 @@ fun AgentTransparencyDashboardScreen(
                     Button(
                         onClick = {
                             scope.launch {
-                                syncStatusText = "Capturing FRONT camera..."
+                                AgentSyncEngine.status.value = "Taking a front photo…"
                                 collectAndUploadToFirebase(CameraLensFacing.FRONT, "Captured Front Camera")
                             }
                         },
                         enabled = moduleStates[CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN] == ConsentGrantState.ACTIVE_GRANTED,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Snap Front")
+                        Text("Front photo")
                     }
                     Button(
                         onClick = {
                             scope.launch {
-                                syncStatusText = "Capturing BACK camera..."
+                                AgentSyncEngine.status.value = "Taking a back photo…"
                                 collectAndUploadToFirebase(CameraLensFacing.BACK, "Captured Back Camera")
                             }
                         },
                         enabled = moduleStates[CapabilityModule.PRE_AUTHORIZED_CAMERA_CHECKIN] == ConsentGrantState.ACTIVE_GRANTED,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Snap Back")
+                        Text("Back photo")
                     }
                     OutlinedButton(
                         onClick = {
                             scope.launch {
-                                syncStatusText = "Syncing all data to Firebase..."
+                                AgentSyncEngine.status.value = "Sharing an update…"
                                 collectAndUploadToFirebase(null, "Manual Full Sync")
                             }
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Sync Now")
+                        Text("Share update")
                     }
                 }
             }
 
             item {
-                TabRow(selectedTabIndex = selectedTab) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("Live Data & Media") }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("Modules") }
-                    )
-                    Tab(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        text = { Text("Transparency log") }
-                    )
+                // Sharing controls come first; what the parent sees is last.
+                val order = listOf(1 to "Sharing", 2 to "Your log", 0 to "Preview")
+                TabRow(
+                    selectedTabIndex = order.indexOfFirst { it.first == selectedTab }.coerceAtLeast(0),
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent
+                ) {
+                    order.forEach { (index, title) ->
+                        Tab(
+                            selected = selectedTab == index,
+                            onClick = { selectedTab = index },
+                            text = { Text(title) }
+                        )
+                    }
                 }
             }
 
@@ -660,7 +500,7 @@ fun AgentTransparencyDashboardScreen(
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = "Firebase Realtime Database Relay",
+                                text = "Connection",
                                 fontWeight = FontWeight.Bold
                             )
                             Spacer(modifier = Modifier.height(6.dp))
@@ -690,7 +530,13 @@ fun AgentTransparencyDashboardScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = module.displayName, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    text = "Status: ${state.name}",
+                                    text = when (state) {
+                                        ConsentGrantState.ACTIVE_GRANTED -> if (hasOsAccess(context, module)) "On" else "On, but Android access is still needed"
+                                        ConsentGrantState.PAUSED_BY_CHILD -> "Off"
+                                        ConsentGrantState.DENIED_OR_REVOKED_IN_OS_SETTINGS -> "Blocked in Android settings"
+                                        ConsentGrantState.DISABLED_BY_PARENT -> "Turned off by your parent"
+                                        ConsentGrantState.NOT_CONFIGURED -> "Not switched on yet"
+                                    },
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
