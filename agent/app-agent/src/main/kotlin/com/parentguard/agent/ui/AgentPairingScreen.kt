@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -157,8 +158,10 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
     val response = remember(refresh) { store.pendingResponse() }
     val sas = remember(refresh) { if (offer != null && response != null) PairingProtocol.computeSas(offer, response) else null }
 
-    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val text = result.contents ?: return@rememberLauncherForActivityResult
+    var pastedCode by remember { mutableStateOf("") }
+
+    // Used for both the scanned QR code and a pasted code: they carry the same text.
+    fun pairWith(text: String) {
         scope.launch {
             busy = true
             message = null
@@ -185,6 +188,10 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
             }
             busy = false
         }
+    }
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let { pairWith(it) }
     }
 
     Scaffold { padding ->
@@ -224,6 +231,25 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
                     modifier = Modifier.fillMaxWidth()
                 ) { Text(if (busy) "Pairing..." else "Scan parent's QR code") }
                 if (!agentRelayReady()) Text(RELAY_NOT_CONFIGURED, color = MaterialTheme.colorScheme.error)
+
+                Text("Cannot scan? Paste the code instead", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "On your parent's phone choose \"Copy pairing code instead\", then paste it here. " +
+                        "You will still compare the matching number before anything is shared.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = pastedCode,
+                    onValueChange = { pastedCode = it },
+                    label = { Text("Pairing code") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = { pairWith(pastedCode.trim()) },
+                    enabled = !busy && agentRelayReady() && pastedCode.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Pair with this code") }
             } else {
                 Text("Check that both phones show the same number.", style = MaterialTheme.typography.titleMedium)
                 Text(

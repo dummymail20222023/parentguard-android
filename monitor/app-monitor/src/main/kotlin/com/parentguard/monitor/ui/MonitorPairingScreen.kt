@@ -267,6 +267,20 @@ fun MonitorPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> 
                             .size(280.dp)
                             .align(androidx.compose.ui.Alignment.CenterHorizontally)
                     )
+                    OutlinedButton(
+                        onClick = {
+                            val code = offer?.let { PairingProtocol.encodeOfferForQr(it) } ?: return@OutlinedButton
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("ParentGuard pairing code", code))
+                            message = "Pairing code copied. Paste it into ParentGuard Agent. It works for 10 minutes."
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Copy pairing code instead") }
+                    Text(
+                        "Use the copy option only when you cannot scan, for example when both apps are on one phone. " +
+                            "Anyone who gets this code in the next 10 minutes could start pairing, so do not share it.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     Text("Waiting for your child's phone…", style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(
                         onClick = {
