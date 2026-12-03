@@ -224,7 +224,7 @@ fun MonitorPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> 
                                     FirebaseRealtimeRelayClient.addChildMember(relayUrl, secret, familyId, childUid)
                                 }
                                 if (admitted.isFailure) {
-                                    message = "Could not reach the relay. Check your connection and try again."
+                                    message = "Could not reach the relay (${admitted.exceptionOrNull()?.message}). Check your connection and try again."
                                     return@launch
                                 }
                                 if (store.completeAsParent()) {
@@ -302,7 +302,7 @@ fun MonitorPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> 
                                     FirebaseRealtimeRelayClient.claimFamily(relayUrl, secret, newOffer.familyId)
                                 }
                                 if (claimed.isFailure) {
-                                    message = "Could not reach the relay. Check your connection and try again."
+                                    message = "Could not reach the relay (${claimed.exceptionOrNull()?.message}). Check your connection and try again."
                                     return@launch
                                 }
                                 store.beginAsParent(newOffer)

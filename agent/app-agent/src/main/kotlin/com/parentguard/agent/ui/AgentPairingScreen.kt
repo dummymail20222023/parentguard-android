@@ -176,7 +176,7 @@ fun AgentPairingScreen(store: PairingStore, relayUrl: String, onPaired: () -> Un
                     store.beginAsChild(scanned, resp)
                     refresh++
                 } else {
-                    message = "Could not reach the relay. Check your internet connection and try again."
+                    message = "Could not reach the relay (${upload.exceptionOrNull()?.message}). Check your internet connection and try again."
                 }
             } catch (e: IllegalArgumentException) {
                 message = e.message
